@@ -419,6 +419,18 @@ def main():
         print("未找到 clips 目录，无需拼接黄金片头。")
         return
 
+    # 确保 resource/ 素材目录存在
+    resource_dir = CLIPS_DIR.parent / "resource"
+    if not resource_dir.exists():
+        resource_dir.mkdir(parents=True, exist_ok=True)
+        print(f"📂 已创建过场动效素材目录: {resource_dir}")
+        print(f"   💡 用途说明：请将过场动效视频（如 titles.mov）放入此目录。")
+        print(f"   💡 文件命名规则：按标题序列号确定优先级，如 01_intro.mov, 02_过渡.mov，")
+        print(f"   💡 当前默认读取 titles.mov 作为 Hook 片头到正片之间的过渡动效。")
+    elif not any(resource_dir.iterdir()):
+        print(f"⚠️  过场动效素材目录为空: {resource_dir}")
+        print(f"   💡 可将 titles.mov 等过场动效放入此目录，Hook 压制时将自动注入。")
+
     # 扫描目录下所有的 metadata 描述文件
     info_files = list(CLIPS_DIR.rglob("clips_info.json"))
     if not info_files:
