@@ -81,7 +81,7 @@
     },
     "stage1_timeline": {
       "provider": "deepseek",
-      "model": "deepseek-reasoner"
+      "model": "deepseek-chat"
     },
     "stage2a_generator": {
       "provider": "deepseek",
@@ -89,7 +89,7 @@
     },
     "stage2b_reviewer": {
       "provider": "deepseek",
-      "model": "deepseek-reasoner"
+      "model": "deepseek-chat"
     },
     "stage3_compliance": {
       "provider": "deepseek",
