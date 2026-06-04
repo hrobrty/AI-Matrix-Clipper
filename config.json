@@ -71,42 +71,6 @@
     }
   },
   "model_routing": {
-    "_slots_help": {
-      "stage1_timeline": "S1 时序初筛: 分析视频字幕，找出情绪波峰/冲突/高潮段落边界",
-      "stage2a_generator": "S2A 创意生成: 为每段切片海选3个不同风格的黄金Hook句+封面Slogan",
-      "stage2b_reviewer": "S2B 盲审裁判: 对3个Hook交叉盲审打分，挑出最高分作为最终片头",
-      "stage3_compliance": "S3 合规终审: 敏感词拦截+违禁消音+生成平台安全的推荐标题/简介/标签",
-      "brand_tagging": "画像打标: 为每个切片生成3-5个受众画像标签(如'做题家,两性心理')",
-      "asr_typo_fix": "字幕纠错: 修正Whisper转录的错别字和同音词"
-    },
-    "stage1_timeline": {
-      "provider": "deepseek"
-    },
-    "stage2a_generator": {
-      "provider": "deepseek"
-    },
-    "stage2b_reviewer": {
-      "provider": "deepseek"
-    },
-    "stage3_compliance": {
-      "provider": "deepseek"
-    },
-    "brand_tagging": {
-      "provider": "deepseek"
-    },
-    "genre_classifier": {
-      "provider": "deepseek"
-    },
-    "asr_typo_fix": {
-      "provider": "deepseek"
-    }
-  },
-  "providers": {
-    "deepseek": {
-      "base_url": "https://api.deepseek.com",
-      "api_key_env": "DEEPSEEK_API_KEY",
-      "default_model": "deepseek-chat",
-      "reasoner_model": "deepseek-reasoner"
-    }
+    "commercial_mode": true
   }
 }
