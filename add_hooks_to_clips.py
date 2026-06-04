@@ -293,7 +293,7 @@ def concat_clips(platform_name: str, clip_paths: list[str], out_path: str):
         print(f"错误输出: {e.stderr.decode('utf-8', errors='ignore')}")
         raise e
 
-def process_single_segment(seg: dict, platform_name: str, video_path: str, words_data: list, full_segments: list, platform_dir: Path, v_duration: float = 0.0):
+def process_single_segment(seg: dict, platform_name: str, video_path: str, words_data: list, full_segments: list, platform_dir: Path, v_duration: float = 0.0, transition_files: list = None):
     clip_num = seg["clip_num"]
     title = seg["title"]
     start = seg["start"]
@@ -356,12 +356,12 @@ def process_single_segment(seg: dict, platform_name: str, video_path: str, words
             # 物理重编码拼接黄金 Hook 片头 + 主片段
             if final_path.exists(): final_path.unlink()
             
-            # 检测是否存在全局专属过场动效 (titles.mov)
-            transition_path = Path(video_path).parent / "resource" / "titles.mov"
+            # 检测 resource/ 目录下的过场动效，按文件名排序后轮播匹配
             clip_concat_list = [str(hook_tmp)]
-            if transition_path.exists():
+            if transition_files:
+                transition_path = transition_files[(clip_num - 1) % len(transition_files)]
                 clip_concat_list.append(str(transition_path))
-                print(f"  ✨ [{clip_num:02d}] 检测到专属过场动效 titles.mov，已自动注入 Hook 缝隙！")
+                print(f"  ✨ [{clip_num:02d}] 注入过场动效: {transition_path.name} (轮播 {(clip_num - 1) % len(transition_files) + 1}/{len(transition_files)})")
             clip_concat_list.append(str(seg_tmp))
             
             concat_clips(platform_name, clip_concat_list, str(final_path))
@@ -424,12 +424,32 @@ def main():
     if not resource_dir.exists():
         resource_dir.mkdir(parents=True, exist_ok=True)
         print(f"📂 已创建过场动效素材目录: {resource_dir}")
-        print(f"   💡 用途说明：请将过场动效视频（如 titles.mov）放入此目录。")
-        print(f"   💡 文件命名规则：按标题序列号确定优先级，如 01_intro.mov, 02_过渡.mov，")
-        print(f"   💡 当前默认读取 titles.mov 作为 Hook 片头到正片之间的过渡动效。")
+        print(f"   💡 用途说明：请将过场动效视频（.mp4/.mov 等）放入此目录。")
+        print(f"   💡 文件命名规则：按文件名排序后轮播匹配切片，如 01_intro.mov, 02_过渡.mov")
+        print(f"   💡 单个文件则始终使用，多个文件按切片序号 (clip_num % N) 轮播。")
     elif not any(resource_dir.iterdir()):
         print(f"⚠️  过场动效素材目录为空: {resource_dir}")
-        print(f"   💡 可将 titles.mov 等过场动效放入此目录，Hook 压制时将自动注入。")
+        print(f"   💡 可将过渡动效视频（.mp4/.mov 等）放入此目录，Hook 压制时将自动注入。")
+
+    # 扫描 resource/ 下所有视频文件，按文件名开头序列号排序后轮播匹配切片
+    _VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".m4v", ".flv", ".webm"}
+    def _seq_key(f: Path) -> tuple:
+        """提取文件名开头的数字作为主排序键，无数字的排到最后"""
+        stem = f.stem
+        digits = ""
+        for ch in stem:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        return (0, int(digits), f.name) if digits else (1, 0, f.name)
+    transition_files = sorted(
+        [f for f in resource_dir.iterdir() if f.is_file() and f.suffix.lower() in _VIDEO_EXTS],
+        key=_seq_key
+    )
+    if transition_files:
+        print(f"🎞️  检测到 {len(transition_files)} 个过场动效: {', '.join(f.name for f in transition_files)}")
+        print(f"   🔄 将按序列号轮播匹配（clip_num % {len(transition_files)}）")
 
     # 扫描目录下所有的 metadata 描述文件
     info_files = list(CLIPS_DIR.rglob("clips_info.json"))
@@ -462,7 +482,7 @@ def main():
             print(f"  ↳ 启动 ThreadPoolExecutor 并发调度，线程数: {max_workers}，待压制切片数: {total_clips}")
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 futures = {
-                    executor.submit(process_single_segment, seg, platform_name, video_path, words_data, full_segments, platform_dir, v_duration): seg
+                    executor.submit(process_single_segment, seg, platform_name, video_path, words_data, full_segments, platform_dir, v_duration, transition_files): seg
                     for seg in segments
                 }
                 
