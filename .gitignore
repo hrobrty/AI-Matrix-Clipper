@@ -1,0 +1,42 @@
+# 敏感配置文件
+.env
+*.pem
+*.pub
+*.key
+
+# 核心运行时数据与日志文件夹
+data/
+logs/
+scratch/
+
+# 视频源、切片和多媒体临时文件
+videos/
+clips/
+*.mp4
+*.mov
+*.wav
+*.m4v
+*.avi
+
+# 历史记录和抓取状态
+video_links.txt
+last_video_id.txt
+
+# 本地数据库文件 (运行时生成)
+*.db
+
+# Python 运行缓存与本地虚拟环境
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+env/
+venv/
+
+# 编辑器与 IDE 临时配置
+.vscode/
+.idea/
+.DS_Store
+
+# Claude Code 本地会话数据
+.claude/

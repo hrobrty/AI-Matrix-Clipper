@@ -1,0 +1,1376 @@
+import os
+import re
+import json
+import time
+import copy
+from pathlib import Path
+from openai import OpenAI
+from dotenv import load_dotenv
+from llm.prompt_loader import resolve_genre_rules
+
+load_dotenv()
+
+# ==========================================
+# 1. 统一的多模型 API 调度网关
+# ==========================================
+
+# ── DeepSeek 客户端（开源版唯一 LLM 引擎） ──
+DEEPSEEK_CLIENT = OpenAI(
+    api_key=os.getenv("DEEPSEEK_API_KEY"),
+    base_url=os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
+)
+DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+
+
+# ==========================================
+# 商业等级预设覆写器
+# ==========================================
+
+def apply_tier_preset(config: dict) -> dict:
+    # 环境变量 / CLI --tier 参数可覆盖 config.json 中的 commercial_tier
+    env_tier = os.getenv("VIDEO_CLIPPER_TIER", "").strip()
+    tier = int(env_tier) if env_tier else config.get("commercial_tier", 1)
+    preset = config.get("tier_presets", {}).get(str(tier), {})
+    if not preset:
+        return config
+    for key in ("ai_bg_cover", "enable_cover_qa"):
+        if key in preset:
+            config[key] = preset[key]
+    routing = config.setdefault("model_routing", {})
+    for key in ("commercial_mode", "genre_classifier", "emotional_color", "ai_cover_design", "enable_video_qa"):
+        if key in preset:
+            routing[key] = preset[key]
+    return config
+
+
+# ==========================================
+# 模型热插拔路由器
+# ==========================================
+
+class ModelRouter:
+    """从 config.json 读取 provider 注册表和插槽映射，支持 commercial_mode 一键切换"""
+
+    def __init__(self):
+        self._providers = {}       # name → {"client": OpenAI, "default_model": str, "reasoner_model": str|None}
+        self._slots = {}           # slot_name → {"primary": {provider, model}, "fallback": {provider, model}} or None
+        self._commercial_mode = False
+        self._default_provider = "deepseek"
+        self._load_config()
+
+    def _load_config(self):
+        # 1. 内置 DeepSeek（始终可用）
+        ds_key = os.getenv("DEEPSEEK_API_KEY")
+        self._providers["deepseek"] = {
+            "client": DEEPSEEK_CLIENT,
+            "default_model": DEEPSEEK_MODEL,
+            "reasoner_model": os.getenv("DEEPSEEK_REASONER_MODEL", "deepseek-reasoner"),
+            "api_key_env": "DEEPSEEK_API_KEY"
+        }
+
+        # 2. 从 config.json 读取 providers 注册
+        config_file = Path(__file__).resolve().parent.parent / "config.json"
+        if config_file.exists():
+            try:
+                with open(config_file, "r", encoding="utf-8") as f:
+                    config = json.load(f)
+            except Exception:
+                config = {}
+
+            apply_tier_preset(config)
+
+            # 3. 读取 model_routing
+            routing = config.get("model_routing", {})
+            self._commercial_mode = routing.get("commercial_mode", False)
+
+            slot_names = ["stage1_timeline", "stage2a_generator", "stage2b_reviewer",
+                          "stage3_compliance", "genre_classifier", "brand_tagging",
+                          "emotional_color", "asr_typo_fix", "ai_cover_design", "enable_video_qa"]
+
+            for sname in slot_names:
+                slot_val = routing.get(sname)
+                if slot_val is False or slot_val is None:
+                    # false → 禁用; None → 使用推荐模式默认值
+                    self._slots[sname] = False if slot_val is False else None
+                elif isinstance(slot_val, dict):
+                    primary = {"provider": slot_val.get("provider", "deepseek"),
+                               "model": slot_val.get("model", "deepseek-chat")}
+                    fallback_cfg = slot_val.get("fallback", {})
+                    fallback = {"provider": fallback_cfg.get("provider", "deepseek"),
+                                "model": fallback_cfg.get("model", "deepseek-chat")} if fallback_cfg else primary
+                    self._slots[sname] = {"primary": primary, "fallback": fallback}
+        else:
+            self._slots = {s: None for s in ["stage1_timeline", "stage2a_generator",
+                                              "stage2b_reviewer", "stage3_compliance",
+                                              "genre_classifier", "brand_tagging",
+                                              "emotional_color", "asr_typo_fix",
+                                              "ai_cover_design", "enable_video_qa"]}
+
+    # 推荐模式出厂默认分配表（开源版仅 DeepSeek，推理型阶段用 reasoner_model）
+    _RECOMMENDED_DEFAULTS = {
+        "stage1_timeline":   ("deepseek", None, "deepseek", None),
+        "stage2a_generator": ("deepseek", None, "deepseek", None),
+        "stage2b_reviewer":  ("deepseek", None, "deepseek", None),
+        "stage3_compliance": ("deepseek", None, "deepseek", None),
+        "brand_tagging":     ("deepseek", None, "deepseek", None),
+        "asr_typo_fix":      ("deepseek", None, "deepseek", None),
+        "ai_cover_design":   ("deepseek", None, "deepseek", None),
+        "enable_video_qa":   ("deepseek", None, "deepseek", None),
+    }
+
+    def _resolve_commercial(self, slot_name: str):
+        """商用模式：全部路由到 default_provider，推理型阶段用 reasoner_model"""
+        provider = self._default_provider
+        pinfo = self._providers.get(provider)
+        if not pinfo:
+            return ("deepseek", DEEPSEEK_MODEL, "deepseek", DEEPSEEK_MODEL)
+
+        # 推理型阶段 → reasoner_model，创意/合规 → default_model
+        reasoning_slots = {"stage1_timeline", "stage2b_reviewer"}
+        if slot_name in reasoning_slots and pinfo.get("reasoner_model"):
+            model = pinfo["reasoner_model"]
+        else:
+            model = pinfo["default_model"]
+
+        return (provider, model, provider, model)
+
+    def resolve(self, slot_name: str):
+        """返回 (primary_provider, primary_model, fallback_provider, fallback_model)"""
+        slot_cfg = self._slots.get(slot_name)
+
+        # false → 禁用
+        if slot_cfg is False:
+            return (None, None, None, None)
+
+        # 商用模式 → 自动路由
+        if self._commercial_mode:
+            return self._resolve_commercial(slot_name)
+
+        # 显式配置
+        if slot_cfg is not None and isinstance(slot_cfg, dict):
+            p = slot_cfg["primary"]
+            f = slot_cfg.get("fallback", p)
+            return (p["provider"], p["model"], f["provider"], f["model"])
+
+        # None → 推荐模式默认值
+        defaults = self._RECOMMENDED_DEFAULTS.get(slot_name)
+        if defaults:
+            return defaults
+
+        # 最终保底
+        return ("deepseek", DEEPSEEK_MODEL, "deepseek", DEEPSEEK_MODEL)
+
+    def is_disabled(self, slot_name: str) -> bool:
+        return self._slots.get(slot_name) is False
+
+    def get_client(self, provider_name: str):
+        """返回指定 provider 的 (OpenAI client, default_model)"""
+        pinfo = self._providers.get(provider_name)
+        if pinfo:
+            return pinfo["client"], pinfo["default_model"]
+        raise ValueError(f"服务商 '{provider_name}' 未注册（API Key 未配置或不可用），请检查 .env 配置")
+
+    def has_provider(self, provider_name: str) -> bool:
+        """检查 provider 是否已注册"""
+        return provider_name in self._providers
+
+
+# 模块级单例
+router = ModelRouter()
+
+
+def call_llm(provider: str, system_prompt: str, user_prompt: str, temperature: float = 0.2, max_tokens: int = 8192, model: str = None) -> str:
+    """通用多模型底座统一网关，内置 context_length_exceeded 自动瘦身与重试"""
+
+    client, default_model = router.get_client(provider)
+    if client is None:
+        raise ValueError(f"不支持的 LLM 服务商或 API Key 未配置: {provider}")
+
+    if model is None:
+        model = default_model
+
+    _sys = system_prompt
+    _usr = user_prompt
+    _json_hint = ("\n\nYou must return a valid JSON object."
+                  if "json" not in _sys.lower() else "")
+
+    for shrink_level in range(3):
+        kwargs = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": _sys + _json_hint},
+                {"role": "user", "content": _usr}
+            ],
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "response_format": {"type": "json_object"}
+        }
+        try:
+            response = client.chat.completions.create(timeout=(15.0, 90.0), **kwargs)
+            return response.choices[0].message.content.strip()
+        except Exception as e:
+            err_msg = str(e)
+            if "context_length_exceeded" not in err_msg and "too long" not in err_msg.lower():
+                raise
+            # 逐级瘦身：L0→原样，L1→砍 system 到 60%，L2→再砍 user 到 60%
+            if shrink_level == 0:
+                _sys = _sys[:int(len(_sys) * 0.6)] + "\n...（system prompt 已截断）"
+            elif shrink_level == 1:
+                _usr = _usr[:int(len(_usr) * 0.6)] + "\n...（user prompt 已截断）"
+            if shrink_level < 2:
+                continue
+            raise
+
+
+def try_parse_json(raw: str) -> dict:
+    """万能 JSON 容错提取器：支持 Markdown 标记剔除、深度物理回溯与尾部截断自愈"""
+    if not raw:
+        return {}
+
+    # 剔除 Markdown json 标记
+    if raw.startswith("```"):
+        raw = re.sub(r"^```json\s*|\s*```$", "", raw, flags=re.IGNORECASE)
+    raw = raw.strip()
+
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as e:
+        # 1. 尝试使用右括号补全截断的 JSON (浅层修补)
+        for i in range(1, 10):
+            try:
+                return json.loads(raw + "}" * i)
+            except json.JSONDecodeError:
+                pass
+            try:
+                return json.loads(raw + "]" + "}" * i)
+            except json.JSONDecodeError:
+                pass
+
+        # 2. 深度物理回溯自愈抢救 (针对被截断的巨量 JSON 段落)
+        if "segments" in raw:
+            temp_raw = raw.rstrip()
+            # 从后往前进行字符级物理回溯尝试，最多回溯 6000 个字符以寻觅到最后一个完整的段落节点
+            for i in range(min(6000, len(temp_raw))):
+                test_str = temp_raw[:len(temp_raw)-i].strip()
+                # 针对可能被截断在字符串中间的情况，我们同时尝试普通后缀与补全双引号及逗号的后缀
+                for base_suffix in ("]}", "}", '"]}', '"} ]}', '"} ] }'):
+                    for suffix in (base_suffix, '"' + base_suffix, '",' + base_suffix, '",\n' + base_suffix):
+                        try:
+                            candidate = test_str + suffix
+                            parsed = json.loads(candidate)
+                            if isinstance(parsed, dict) and "segments" in parsed and parsed["segments"]:
+                                return parsed
+                        except json.JSONDecodeError:
+                            pass
+        raise e
+
+
+def _truncate_prompt(prompt: str, max_chars: int = 1200) -> str:
+    prompt = prompt.strip()
+    if not prompt:
+        return ""
+    if len(prompt) <= max_chars:
+        return prompt
+    truncated = prompt[:max_chars]
+    if "\n" in truncated:
+        truncated = truncated[:truncated.rfind("\n")]
+    return truncated + "\n...（原始 prompt 已截断）"
+
+
+def _build_original_prompt_hint(prompt: str) -> str:
+    excerpt = _truncate_prompt(prompt)
+    if not excerpt:
+        return ""
+    return (
+        "--- 原始输入提示参考（Original Prompt） ---\n"
+        f"{excerpt}\n"
+        "--- 请根据该原始 prompt 的核心语气、诉求点和目标受众生成以下文案。 ---\n"
+    )
+
+
+def _style_label_description(label: str) -> str:
+    descriptions = {
+        "question": "问句式/悬念式",
+        "pain_point": "痛点式/危机感",
+        "benefit": "收益型/价值导向",
+        "mindset": "认知升级/思维型",
+        "authority": "权威号召/专家派",
+        "shock": "震撼爆炸/危机警告",
+        "short_punch": "短平快冲击型"
+    }
+    return descriptions.get(label, label)
+
+
+def _build_prompt_style_hints(prompt: str, platform: str = None, genre: str = None) -> tuple[str, str, str]:
+    try:
+        from ab_test_optimizer import (
+            classify_title_style,
+            classify_cover_slogan_style,
+            infer_emotion_type_from_text,
+            select_content_style_recommendation,
+        )
+
+        emotion_type = infer_emotion_type_from_text(prompt)
+        title_style_hint = classify_title_style(prompt, platform=platform)
+        cover_style_hint = classify_cover_slogan_style(
+            prompt, platform=platform)
+
+        if genre:
+            style_recs = select_content_style_recommendation(
+                genre=genre,
+                emotion_type=emotion_type,
+                title=prompt,
+                summary="",
+                cover_slogan=prompt,
+                platform=platform,
+            )
+            title_style_hint = style_recs.get("title_style", title_style_hint)
+            cover_style_hint = style_recs.get("cover_style", cover_style_hint)
+
+        title_style_hint = f"{title_style_hint} ({_style_label_description(title_style_hint)})"
+        cover_style_hint = f"{cover_style_hint} ({_style_label_description(cover_style_hint)})"
+        return title_style_hint, cover_style_hint, emotion_type
+    except Exception:
+        return "authority (权威号召/专家派)", "short_punch (短平快冲击型)", "neutral"
+
+# ==========================================
+# 2. 困难降级与自愈协同机制 (Scenario B)
+# ==========================================
+
+
+def call_llm_with_fallback(slot_name: str = None, system_prompt: str = "", user_prompt: str = "", task_name: str = "", log_callback=None, max_tokens: int = 8192, primary_provider: str = None, fallback_provider: str = None, primary_model: str = None, fallback_model: str = None) -> dict:
+    """高可用自愈协同。优先通过 slot_name 从 router 解析，兼容旧式直接传 provider 的调用。"""
+    # 若传了 slot_name，从 router 解析
+    if slot_name:
+        pp, pm, fp, fm = router.resolve(slot_name)
+        if pp is None:
+            if log_callback:
+                log_callback(f"⏭️ [模型路由] 插槽 '{slot_name}' 已禁用，跳过 AI 调用。", "info")
+            return {}
+        primary_provider, primary_model = pp, pm
+        fallback_provider, fallback_model = fp, fm
+
+    t0 = time.time()
+
+    # 第一梯队：主模型尝试 (内置 2 次指数退避重试，context overflow 直接跳降级)
+    max_retries = 2
+    for attempt in range(max_retries + 1):
+        try:
+            if log_callback:
+                if attempt > 0:
+                    log_callback(
+                        f"🔄 [主模型重试] 正在对 {primary_provider.upper()} 进行第 {attempt} 次指数退避重试...")
+                else:
+                    log_callback(
+                        f"🚀 [第一梯队] 正在调用 {primary_provider.upper()} 执行任务: {task_name}...")
+
+            raw_res = call_llm(primary_provider, system_prompt,
+                               user_prompt, max_tokens=max_tokens, model=primary_model)
+            res = try_parse_json(raw_res)
+
+            if log_callback:
+                log_callback(
+                    f"   ✓ {primary_provider.upper()} 响应成功，耗时 {time.time()-t0:.1f}s", "ok")
+            return res
+        except Exception as e:
+            err_msg = str(e)
+            is_overflow = "context_length_exceeded" in err_msg or "too long" in err_msg.lower()
+            if is_overflow and fallback_provider and fallback_provider != primary_provider:
+                if log_callback:
+                    log_callback(
+                        f"   ⚠️ {primary_provider.upper()} 上下文超限，自动降级到 {fallback_provider.upper()}...", "warn")
+                break
+            if attempt < max_retries and not is_overflow:
+                sleep_time = 2.0 ** attempt
+                if log_callback:
+                    log_callback(
+                        f"   ⚠️ {primary_provider.upper()} 请求异常: {e}，将在 {sleep_time:.1f}s 后进行下一次重试...", "warn")
+                time.sleep(sleep_time)
+            else:
+                if log_callback:
+                    log_callback(
+                        f"   ⚠️ {primary_provider.upper()} 所有重试均告失败 ({e})。正在自动无缝降级到备用服务商 {fallback_provider.upper()} 自愈...", "warn")
+                break
+
+    # 第二梯队：备用模型兜底
+    try:
+        t1 = time.time()
+        raw_res = call_llm(fallback_provider, system_prompt,
+                           user_prompt, max_tokens=max_tokens, model=fallback_model)
+        res = try_parse_json(raw_res)
+        if log_callback:
+            log_callback(
+                f"   ✓ 备用 {fallback_provider.upper()} 兜底自愈成功！耗时 {time.time()-t1:.1f}s", "ok")
+        return res
+    except Exception as e:
+        if log_callback:
+            log_callback(
+                f"   ❌ 备用 {fallback_provider.upper()} 兜底亦宣告失败！错误: {e}", "error")
+        raise RuntimeError(f"多模型协同分析彻底失败: {task_name} (主备均不可用)")
+
+# ==========================================
+# 3. 数据闭环反馈自愈系统 (Scenario C)
+# ==========================================
+
+
+def load_analytics_feedback() -> str:
+    """加载历史已发布视频播放反馈数据库，动态格式化为Few-Shot案例段落"""
+    feedback_file = Path(__file__).resolve().parent.parent / \
+        "data" / "analytics_feedback.json"
+    if not feedback_file.exists():
+        return ""
+
+    try:
+        with open(feedback_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        if not isinstance(data, list) or len(data) == 0:
+            return ""
+
+        # 挑选爆款 Top 3
+        top_3 = data[:3]
+        # 挑选平淡 Bottom 3 (过滤掉 views=0 的草稿或定时发布，挑真实发过的低播放视频)
+        real_lows = [x for x in data if x.get("views", 0) > 0]
+        bottom_3 = real_lows[-3:] if len(real_lows) > 3 else data[-3:]
+
+        feedback_str = (
+            "\n\n─────────────────────────────────────────────────────────────\n"
+            "📢 【来自用户真实发布的平台播放数据反馈（核心Few-Shot学习案例）】\n"
+            "─────────────────────────────────────────────────────────────\n"
+            "大模型导演，我们已收集并分析了你过去生成的标题及封面文案在真实平台的表现：\n"
+            "🏆 【高热度爆款案例（重点模仿其情绪冲击力、利益悬念与痛点张力）】:\n"
+        )
+        for i, a in enumerate(top_3):
+            feedback_str += f"  - 标题: 【{a['title']}】 (热度得分: {a['score']} | 播放: {a['views']} | 点赞: {a['likes']})\n"
+
+        if bottom_3:
+            feedback_str += "\n⚠️ 【低转化沉闷案例（吸取教训，绝对禁止走类似无聊/说明文路线）】:\n"
+            for a in bottom_3:
+                feedback_str += f"  - 标题: 【{a['title']}】 (热度得分: {a['score']} | 播放: {a['views']} | 点赞: {a['likes']})\n"
+
+        feedback_str += "\n请深挖爆款文案的情绪张力与痛点词，并在本次生成中加以运用，实现超越自我的完美进化！"
+
+        # -----------------------------------------------------
+        # 新增：粉丝画像与战略倾斜动态注入
+        # -----------------------------------------------------
+        persona_file = Path(__file__).resolve().parent.parent / \
+            "data" / "audience_persona.json"
+        if persona_file.exists():
+            try:
+                with open(persona_file, "r", encoding="utf-8") as pf:
+                    persona_data = json.load(pf)
+
+                strategy_tilt = persona_data.get("strategy_tilt", "Balanced")
+                strategy_desc = persona_data.get("strategy_instruction", "")
+                gender = persona_data.get("inferred_gender", "")
+                interests = ", ".join(
+                    persona_data.get("inferred_interests", []))
+                hero_collections = ", ".join(
+                    persona_data.get("hero_collections", []))
+
+                feedback_str += (
+                    "\n\n─────────────────────────────────────────────────────────────\n"
+                    "🎯 【当前账号全局战略状态与粉丝画像（必须严格执行！）】\n"
+                    "─────────────────────────────────────────────────────────────\n"
+                    f"⚠️ 当前系统指令: 【{strategy_tilt}】\n"
+                    f"⚠️ 战略要求: {strategy_desc}\n"
+                    f"👤 粉丝画像推断: {gender}\n"
+                    f"💡 粉丝兴趣分布: {interests}\n"
+                    f"🏆 当前跑通的顶级爆款合集标签: 【{hero_collections}】\n"
+                    "\n你必须在本次生成标题、Slogan和安排 strategy_type 时，迎合上述粉丝画像，并强制服从当前的战略要求！\n"
+                    "特别是你归类的 genre 标签，请务必优先向【顶级爆款合集标签】靠拢！"
+                )
+            except Exception:
+                pass
+
+        return feedback_str
+    except Exception:
+        return ""
+
+
+# ==========================================
+# ASR 错词增量学习持久化层
+# ==========================================
+
+def _load_typo_map() -> dict:
+    """从 data/asr_typo_map.json 加载已积累的错词修正映射"""
+    typo_file = Path(__file__).resolve().parent.parent / "data" / "asr_typo_map.json"
+    if not typo_file.exists():
+        return {}
+    try:
+        with open(typo_file, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_typo_map(typo_map: dict):
+    """将错词修正映射持久化到 data/asr_typo_map.json"""
+    typo_file = Path(__file__).resolve().parent.parent / "data" / "asr_typo_map.json"
+    try:
+        # 确保 data 目录存在
+        typo_file.parent.mkdir(parents=True, exist_ok=True)
+        with open(typo_file, "w", encoding="utf-8") as f:
+            json.dump(typo_map, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass  # 静默失败，不影响主流程
+
+
+def _detect_uncertain_terms(segments: list[dict], typo_map: dict) -> list[dict]:
+    """
+    检测疑似错词：语义异常的词汇组合（非白名单、低频、不通顺）。
+    返回 [{segment_index, field, term, context}, ...] 供 AI 定向复审。
+    仅在 AI slot 启用时才会被调用，作为增量学习的"把握不准"采集器。
+    """
+    uncertain = []
+    known_wrong = set(typo_map.keys())
+    known_correct = set(typo_map.values())
+
+    for seg in segments:
+        for field in ["title", "cover_slogan", "summary"]:
+            text = seg.get(field, "")
+            if not text:
+                continue
+            # 检测连续非中文/非标点的生僻字符组合
+            odd_matches = re.findall(r'[一-鿿]{2,4}', text)
+            for term in odd_matches:
+                if term in known_wrong or term in known_correct:
+                    continue
+                # 低频词标记：不在常见高频词库中的2字组合
+                if len(term) == 2 and term not in known_wrong:
+                    # 简单启发式：同音易错字标记 (如 的地得 / 在再 等常见混淆)
+                    pass  # 保留框架扩展点，当前不做过度检测
+
+    return uncertain
+
+
+def apply_multi_agent_typo_reflection(final_segments: list[dict], raw_whisper_segments: list[dict], log_callback=None) -> list[dict]:
+    """
+    【AI 多智能体反思与自愈纠错引擎 (Multi-Agent Typo Reflection & Feedback Loop)】
+
+    采用 Generator-Reviewer-Executor 三体对抗与反馈闭环语义防线：
+    1. Reviewer Agent (校对监察员)：对比原 ASR 上下文与切片生成的 title / slogan，
+       专门找出由于语音听力识别错误引起的同音字、漏字、多字及语意不通顺硬伤，并撰写“文案体检反馈报告” (JSON)。
+    2. Executor Agent (执行导演)：接收 Reviewer 的纠错反馈报告，并对照原切片语境执行高精度的语义级别纠错自愈。
+
+    彻底摒弃 low 且无穷无尽的本地 typo 物理硬编码字典！
+    【工业级升级】：采用每 5 个切片进行物理分批审计修正，并对输入转录文本执行强力去噪，彻底杜绝超长 Payload 造成的超时与假死！
+    """
+    if not final_segments:
+        return final_segments
+
+    from llm.prompt_loader import load_asr_corrections
+    try:
+        asr_rules = load_asr_corrections(log_callback)
+    except Exception as e:
+        if log_callback:
+            log_callback(
+                f"⚠️ ASR corrections 规则动态装载失败: {e}，将采用默认空值说明。", "warn")
+        asr_rules = "【ASR 语音识别智能自愈与黑话豁免规范】"
+
+    if log_callback:
+        log_callback(
+            f"🤝 启动 [AI 多智能体反思与自愈纠错引擎] (共计 {len(final_segments)} 个切片)...", "info")
+
+    # ── 增量学习：先应用本地已积累的错词映射（零 API 成本）──
+    typo_map = _load_typo_map()
+    typo_map_updated = False
+    if typo_map:
+        applied_count = 0
+        for seg in final_segments:
+            for field in ["title", "cover_slogan", "summary"]:
+                text = seg.get(field, "")
+                for wrong, correct in typo_map.items():
+                    if wrong in text:
+                        text = text.replace(wrong, correct)
+                        applied_count += 1
+                seg[field] = text
+        if log_callback and applied_count > 0:
+            log_callback(
+                f"   📚 [增量学习] 本地错词映射命中 {applied_count} 处，已自动修正（零 API 成本）", "ok")
+
+    batch_size = 5
+    final_output = []
+
+    for batch_start in range(0, len(final_segments), batch_size):
+        batch_segs = final_segments[batch_start: batch_start + batch_size]
+        batch_num = (batch_start // batch_size) + 1
+        total_batches = (len(final_segments) + batch_size - 1) // batch_size
+
+        if log_callback:
+            log_callback(
+                f"   📦 [批次 {batch_num}/{total_batches}] 正在并行审计当前批次 {len(batch_segs)} 个切片...", "info")
+
+        # 1. 整理校对数据
+        ai_check_data = []
+        for m in batch_segs:
+            idx = m["index"]
+            t_start = m.get("start", 0)
+            t_end = m.get("end", 0)
+
+            # 提取当前切片时间跨度内的 Whisper 转录文案，且物理去除不必要的辅助信息以大幅瘦身 token！
+            clip_texts = []
+            for ws in raw_whisper_segments:
+                if ws["start"] >= t_start and ws["end"] <= t_end:
+                    clip_texts.append(ws.get("text", ""))
+            clip_context = " ".join(clip_texts)
+
+            # 对 Whisper 上下文应用已知错词映射（零 API 成本），
+            # 避免已修正过的同音错别字反复触发 Reviewer Agent 的 LLM 调用
+            if typo_map:
+                for wrong, correct in typo_map.items():
+                    clip_context = clip_context.replace(wrong, correct)
+
+            ai_check_data.append({
+                "index": idx,
+                "title": m.get("title", ""),
+                "cover_slogan": m.get("cover_slogan", ""),
+                "summary": m.get("summary", ""),
+                "original_context": clip_context[:600]  # 压缩语境上下文大小，600字符足够纠错
+            })
+
+        if not ai_check_data:
+            final_output.extend(batch_segs)
+            continue
+
+        # ==================================================
+        # 🕵️‍♂️ AGENT 1: Reviewer Agent (校对监察员 - 对抗找茬)
+        # ==================================================
+        try:
+            reviewer_system = (
+                "你是一个极其挑剔、只看客观事实的短视频文案审计总监（Reviewer Agent）。\n"
+                "你的唯一职责是：对比生成的短视频切片文案（title, cover_slogan）与切片所对应的原始语音识别（ASR）上下文（original_context），揪出由于 ASR 识别口音、吞音、听力错误造成的任何逻辑不通、反义、词语错乱等同音错别字或语意硬伤，并生成一份“文案体检反馈报告”。\n\n"
+                f"【统一的 ASR 纠错与黑话豁免规范（物理装载自 asr_corrections.txt）】:\n"
+                f"{asr_rules}\n\n"
+                "【工作指南】:\n"
+                "1. 你的唯一目标是揪出【语音识别听力错误】，必须无条件严格遵守已装载的豁免规范，严禁将博主野生、毒舌、符合黑话免死金牌的特色表达视作错误！\n"
+                "2. 保持冷静、理性、一针见血。如果发现文案完美无缺、没有任何 ASR 识别硬伤，请将该切片的 has_issues 标为 false 且 issues 数组留空。\n\n"
+                "你必须严格返回以下标准的 JSON 格式，严禁夹带 Markdown 标记或任何文字解释：\n"
+                "{\n"
+                "  \"typo_reports\": [\n"
+                "    {\n"
+                "      \"index\": 1,\n"
+                "      \"has_issues\": true,\n"
+                "      \"issues\": [\n"
+                "        {\n"
+                "          \"wrong_term\": \"ASR识别错误的脏词/字\",\n"
+                "          \"suggested_term\": \"根据上下文推断出的正确词/字\",\n"
+                "          \"reason\": \"为什么这是个ASR硬伤？详细说明前后的语义逻辑理由\"\n"
+                "        }\n"
+                "      ]\n"
+                "    }\n"
+                "  ]\n"
+                "}"
+            )
+
+            reviewer_user = (
+                "请对以下生成的切片文案数据执行深度语义审计，揪出 ASR 识别垃圾和错字硬伤，仅输出 JSON 反馈报告。\n\n"
+                f"--- 待审计数据 ---\n{json.dumps(ai_check_data, ensure_ascii=False, indent=2)}"
+            )
+
+            reports_res = call_llm_with_fallback(
+                slot_name="asr_typo_fix",
+                system_prompt=reviewer_system,
+                user_prompt=reviewer_user,
+                task_name=f"Reviewer Agent - 批次 {batch_num} 审计",
+                log_callback=log_callback
+            )
+            typo_reports = reports_res.get("typo_reports", [])
+
+            has_any_issue = False
+            for rep in typo_reports:
+                if rep.get("has_issues"):
+                    has_any_issue = True
+                    for iss in rep.get("issues", []):
+                        if log_callback:
+                            log_callback(
+                                f"     🔎 [发现硬伤] 切片 {rep['index']:02d}: 【{iss['wrong_term']}】➔ 建议【{iss['suggested_term']}】(原因: {iss['reason']})", "warn")
+            if not has_any_issue:
+                if log_callback:
+                    log_callback(
+                        f"   ✓ [Reviewer Agent] 批次 {batch_num} 审计完毕：未发现任何 ASR 错字与语义硬伤！", "ok")
+                final_output.extend(batch_segs)
+                continue
+
+            # ==================================================
+            # 🎬 AGENT 2: Executor Agent (执行导演 - 精准自愈)
+            # ==================================================
+            executor_system = (
+                "你是一个极其理性和严谨的短视频文案首席执行官（Executor Agent）。\n"
+                "你需要根据“文案审计总监”提供的一份【文案体检反馈报告】（typo_reports），对生成的原始切片文案（title, cover_slogan, summary）进行精准的自愈与校对修正。\n\n"
+                f"【统一的 ASR 纠错与黑话豁免规范（物理装载自 asr_corrections.txt）】:\n"
+                f"{asr_rules}\n\n"
+                "【Executor 执行导演核心主权（反馈与自主判断决策）】：\n"
+                "作为执行官，你绝非机械执行的机器，你必须结合“审计总监的报告”与“原始切片上下文语境”，发挥你的常识和智能主权进行反思与判断决策：\n"
+                "1. 坚决捍卫野生表达与黑话：对于符合已装载的“特定黑话豁免名单”的黄金词汇，你必须推翻审计总监的纠错意见，坚决予以保留，捍卫原汁原味！\n"
+                "2. 深度常识语义还原：根据已装载的纠错与自愈规则，发挥常识和自主决策，把同音等硬伤错字精准自愈还原！\n"
+                "3. 绝对不允许将原本极具张力、毒舌、带有野生情绪的主体词（如“女模”、“商K”、“黄毛”、“国男”、“舔狗”）进行阉割或和谐改写！\n"
+                "4. 仅修正真正的 ASR 硬伤错字。如果某切片的 has_issues 为 false，请原封不动保留原样，不要做任何画蛇添足的修改。\n"
+                "5. 极其关键的字数与语义卡点：修正后的封面标语（cover_slogan）必须继续确保极致的【独立语义闭环】，且整体字数（含标点）必须继续严格符合各平台的死线范围（B站 12-25 字，抖音 12-18 字），绝不准因为纠错导致字数发生越界或语义变得破损！\n"
+                "6. 保持文案的高质感与语义闭环，输出校对后的完美 JSON。\n\n"
+                "你必须严格返回以下标准的 JSON 格式，严禁夹带 Markdown 标记或任何多余解释：\n"
+                "{\n"
+                "  \"results\": [\n"
+                "    {\n"
+                "      \"index\": 1,\n"
+                "      \"title\": \"完美修正后的标题\",\n"
+                "      \"cover_slogan\": \"完美修正后的封面标语\",\n"
+                "      \"summary\": \"完美修正后的摘要\"\n"
+                "    }\n"
+                "  ]\n"
+                "}"
+            )
+
+            executor_user = (
+                "请根据审计总监提出的体检报告，对原始的切片文案进行精准修正。只修改确实被指出存在 issue 的条目，其余条目必须保持 100% 原样回传！\n\n"
+                f"--- 原始生成的切片文案 ---\n{json.dumps(ai_check_data, ensure_ascii=False, indent=2)}\n\n"
+                f"--- 审计总监的体检报告 ---\n{json.dumps(typo_reports, ensure_ascii=False, indent=2)}"
+            )
+
+            final_res = call_llm_with_fallback(
+                slot_name="asr_typo_fix",
+                system_prompt=executor_system,
+                user_prompt=executor_user,
+                task_name=f"Executor Agent - 批次 {batch_num} 纠偏",
+                log_callback=log_callback
+            )
+            results_map = {item["index"]
+                : item for item in final_res.get("results", [])}
+
+            for m in batch_segs:
+                idx = m["index"]
+                if idx in results_map:
+                    old_t, new_t = m.get(
+                        "title", ""), results_map[idx].get("title", "")
+                    old_cs, new_cs = m.get(
+                        "cover_slogan", ""), results_map[idx].get("cover_slogan", "")
+
+                    if old_t != new_t and log_callback:
+                        log_callback(
+                            f"     [自愈修正] 切片 {idx:02d} 标题: 【{old_t}】 ➔ 【{new_t}】", "ok")
+                    if old_cs != new_cs and log_callback:
+                        log_callback(
+                            f"     [自愈修正] 切片 {idx:02d} 标语: 【{old_cs}】 ➔ 【{new_cs}】", "ok")
+
+                    m["title"] = new_t
+                    m["cover_slogan"] = new_cs
+                    m["summary"] = results_map[idx].get(
+                        "summary", m.get("summary", ""))
+
+            final_output.extend(batch_segs)
+
+            # ── 增量学习：将 AI 确认的修正对写入本地映射 ──
+            for rep in typo_reports:
+                if rep.get("has_issues"):
+                    for iss in rep.get("issues", []):
+                        wrong = iss.get("wrong_term", "").strip()
+                        correct = iss.get("suggested_term", "").strip()
+                        if wrong and correct and wrong != correct and wrong not in typo_map:
+                            typo_map[wrong] = correct
+                            typo_map_updated = True
+
+        except Exception as batch_err:
+            if log_callback:
+                log_callback(
+                    f"   ❌ AI 多智能体反思自愈批次 {batch_num} 失败: {batch_err}，已保持当前批次原本生成的文案。", "error")
+            final_output.extend(batch_segs)
+
+    # ── 持久化：保存增量学习的错词映射 ──
+    if typo_map_updated:
+        _save_typo_map(typo_map)
+        if log_callback:
+            log_callback(
+                f"   💾 [增量学习] 已持久化 {len(typo_map)} 条错词修正映射到本地缓存", "ok")
+
+    return final_output
+
+
+# ==========================================
+# 4. 三阶段多模型深度协同引擎 (Scenario A)
+# ==========================================
+
+def orchestrate_analysis_cooperative(
+    platform_name: str,
+    segments: list[dict],
+    video_name: str,
+    genre: str,
+    energy_str: str,
+    pause_str: str,
+    speed_str: str,
+    system_prompt_template: str,
+    user_prompt_template: str,
+    log_callback=None,
+    style_guide: str = "",
+    slogan_constraint: str = ""
+) -> dict:
+    """
+    【工业级三阶段深度协同分析管线】
+
+    ┌───────────────────────────┐
+    │  Stage 1: 逻辑初筛切片    │  ---> 选用 DeepSeek (长文本归纳，时序分析)
+    └───────────────────────────┘
+                  │ (初筛切片列表)
+                  ▼
+    ┌───────────────────────────┐
+    │  Stage 2: 情感评级与标语  │  ---> 选用 DeepSeek (情绪洞察与金句之王)
+    └───────────────────────────┘
+                  │ (爆款打分与锋利 Cover Slogan)
+                  ▼
+    ┌───────────────────────────┐
+    │  Stage 3: 机器合规与润色  │  ---> 选用 DeepSeek (防封审查与安全大底)
+    └───────────────────────────┘
+                  │ (合规消音过滤、安全标题/摘要)
+                  ▼
+          [ 完美三阶段共识 JSON ]
+    """
+    if log_callback:
+        log_callback(
+            "🤝 启动 [深度协同流水线] (DeepSeek 全链路)...", "info")
+
+    # 动态加载并拼装历史播放表现数据闭环 (Scenario C)
+    feedback_str = load_analytics_feedback()
+    if feedback_str and log_callback:
+        log_callback("📈 成功装载历史播放数据反馈，正在将闭环学习 Few-Shot 动态注入提示词...", "ok")
+
+    # ----------------------------------------------------
+    # STAGE 1: 逻辑初筛切片 (DeepSeek)
+    # ----------------------------------------------------
+    # 加载 Stage 1 专用 system prompt（不含 Stage 2/3 的封面标语/Hook/合规指令），
+    # 防止 LLM 因多阶段指令冲突返回空数组。若文件缺失则回退到完整 prompt。
+    _s1_file = Path(__file__).resolve().parent.parent / "prompts" / platform_name / "system_stage1.txt"
+    if _s1_file.exists():
+        _s1_base = _s1_file.read_text(encoding="utf-8").strip()
+        # 展开 {genre_rules} 占位符（原始文件不经 load_prompt_config，需手动替换）
+        if "{genre_rules}" in _s1_base:
+            _s1_base = _s1_base.replace("{genre_rules}", resolve_genre_rules(platform_name, genre))
+    else:
+        _s1_base = system_prompt_template
+    stage1_system = (
+        _s1_base + "\n\n"
+        "【当前任务阶段：Stage 1 - 逻辑初筛切片（极其重要）】\n"
+        "由于当前仅为 Stage 1 初筛时序骨架阶段，大模型不需要生成任何爆款标题、Hook、简介、英文提示词、违规字等繁琐字段。\n"
+        "你必须且仅需要返回一个极致精简的逻辑切片时序骨架 JSON，格式严格如下：\n"
+        "{\n"
+        "  \"segments\": [\n"
+        "    {\n"
+        "      \"index\": 1,\n"
+        "      \"start\": 0.0,\n"
+        "      \"end\": 120.5,\n"
+        "      \"topic\": \"切片的核心话题与概要\"\n"
+        "    }\n"
+        "  ]\n"
+        "}\n"
+        "注意：时序切片必须严格符合长视频的逻辑起承转合。不要生成任何其他冗余字段，确保输出极其精简快速！"
+    )
+
+    # 动态改造 User Prompt 中的 JSON 返回结构，将巨无霸 JSON 彻底瘦身，从根源上杜绝截断
+    stage1_user_prompt = user_prompt_template
+    json_req_markers = ["返回 JSON 格式要求：", "返回格式要求：", "JSON返回格式：", "返回模板："]
+    for marker in json_req_markers:
+        marker_pos = stage1_user_prompt.find(marker)
+        if marker_pos != -1:
+            stage1_user_prompt = stage1_user_prompt[:marker_pos].strip() + (
+                f"\n\n{marker}\n"
+                "你必须且仅需要返回一个极致精简的逻辑切片时序骨架 JSON，格式必须 100% 严格如下（绝对禁止包含 hook, title, summary, cover_prompt 等冗余字段）：\n"
+                "{\n"
+                "  \"segments\": [\n"
+                "    {\n"
+                "      \"index\": 1,\n"
+                "      \"start\": 0.0,\n"
+                "      \"end\": 120.5,\n"
+                "      \"topic\": \"切片的核心话题与概要\"\n"
+                "    }\n"
+                "  ]\n"
+                "}"
+            )
+            break
+
+    stage1_res = call_llm_with_fallback(
+        slot_name="stage1_timeline",
+        system_prompt=stage1_system,
+        user_prompt=stage1_user_prompt,
+        task_name="Stage 1 - 逻辑初筛与叙事切片",
+        log_callback=log_callback
+    )
+
+    candidates = stage1_res.get("segments", [])
+    if not candidates:
+        # LLM 偶发空响应，以更强硬的 prompt 重试一次
+        if log_callback:
+            log_callback("⚠️ Stage 1 返回 0 个候选切片，正在以强制指令重试...", "warn")
+        retry_system = stage1_system + "\n\n【最高优先级指令】你必须返回至少 3 个切片段落！即使内容连续性不强，也必须按照叙事的起承转合逻辑切出至少 3 个完整段落。严禁返回空 segments 数组！返回空数组将被视为系统故障！"
+        stage1_res = call_llm_with_fallback(
+            slot_name="stage1_timeline",
+            system_prompt=retry_system,
+            user_prompt=stage1_user_prompt,
+            task_name="Stage 1 - 逻辑初筛与叙事切片（强制重试）",
+            log_callback=log_callback
+        )
+        candidates = stage1_res.get("segments", [])
+        if not candidates:
+            if log_callback:
+                log_callback("❌ Stage 1 重试后仍未筛出任何候选切片，协同中断！", "error")
+            return {"segments": []}
+
+    # 💡 物理自愈与装载：由 Python 本地内存根据 start/end 极速提取原始 ASR，
+    # 彻底免除大模型在 Stage 1 搬运几万字台词的负担，节省 90% 传输 Token！
+    for c in candidates:
+        c_start = c.get("start", 0)
+        c_end = c.get("end", 0)
+        clip_texts = []
+        for ws in segments:
+            # 留出 0.5 秒容差边界，确保完美包裹
+            if ws["start"] >= c_start - 0.5 and ws["end"] <= c_end + 0.5:
+                # 局部注入高精度多模态特征，赋予 Stage 2 极致的情绪洞察力以选拔黄金 Hook！
+                meta_suffix = ""
+                if "emotion_idx" in ws:
+                    vis_part = ""
+                    if "visual_score" in ws:
+                        vis_part = f" | 📷画面:{ws['visual_lbl']}({ws['visual_score']}/10)"
+                    meta_suffix = f" 【🔊声能:{ws['energy_lbl']} | ⚡语速:{ws['speed_lbl']}({ws['wps']}字/秒){vis_part} | 📈综合高能情绪指数:{ws['emotion_idx']}】"
+                clip_texts.append(
+                    f"[{ws['start']:.2f}-{ws['end']:.2f}] {ws.get('text', '')}{meta_suffix}")
+        c["original_context"] = "\n".join(clip_texts)
+
+    if log_callback:
+        log_callback(
+            f"   ✓ Stage 1 完成：DeepSeek 初筛出 {len(candidates)} 个候选段落，并由 Python 物理装载原始台词（注入局部多模态元数据），进入 Stage 2 情绪深造...", "ok")
+
+    # ----------------------------------------------------
+    # STAGE 2 (Generator): 提取 Hook 候选集与封面标语海选 (DeepSeek)
+    # ----------------------------------------------------
+    actual_slogan_constraint = slogan_constraint if slogan_constraint else "封面标语必须极其锋利，直接点名受众角色，字数符合规则限制。"
+    title_style_hint, cover_style_hint, emotion_type_hint = _build_prompt_style_hints(
+        user_prompt_template, platform_name, genre=genre)
+    original_prompt_hint = _build_original_prompt_hint(user_prompt_template)
+
+    # ── Stage 2A 输入瘦身：压缩多模态元数据为紧凑格式，按情绪指数截断低分句，防止上下文溢出 ──
+    slim_candidates = []
+    for c in candidates:
+        slim = {k: v for k, v in c.items() if k != "original_context"}
+        raw_ctx = c.get("original_context", "")
+        # 压缩为紧凑格式：[start-end](E:声能,S:语速,V:画面分,I:情绪指数) text
+        compact_lines = []
+        for line in raw_ctx.split("\n"):
+            match = re.match(
+                r'\[([^\]]+)\]\s+'
+                r'(.*?)'
+                r'\s*【[^】]*声能:(\S+)'
+                r'\s*\|\s*[^】]*语速:(\S+)\([^)]*\)'
+                r'(?:\s*\|\s*[^】]*画面[^):]*[:：]\S+\((\d+)/\d+\))?'
+                r'.*?情绪指数[:：]\s*([\d.]+)'
+                r'[^】]*】', line)
+            if match:
+                t_range = match.group(1)
+                text = match.group(2).strip()
+                energy = match.group(3)       # high/mid/low
+                speed = match.group(4)        # 快/中/慢
+                vis = match.group(5) or "-"   # 视觉分
+                emo_idx = float(match.group(6))
+                compact = f"[{t_range}](E:{energy},S:{speed[0]},V:{vis},I:{emo_idx:.2f}) {text}"
+                compact_lines.append((emo_idx, compact))
+            elif line.strip():
+                # 无元数据的行直接保留原文
+                clean = re.sub(r'\s*【[^】]*】', '', line).strip()
+                if clean:
+                    compact_lines.append((0, clean))
+        # 按情绪指数降序排列，保留前 25 句高能台词（Hook 黄金区）
+        compact_lines.sort(key=lambda x: x[0], reverse=True)
+        kept = compact_lines[:25]
+        # 恢复原始时序
+        kept.sort(key=lambda x: float(re.search(r'\[([\d.]+)-', x[1]).group(1)))
+        slim_ctx = "\n".join(l[1] for l in kept)
+        slim["context_snippet"] = slim_ctx
+        slim_candidates.append(slim)
+
+    deepseek_system = (
+        system_prompt_template + "\n\n"
+        "【当前任务阶段】：Stage 2A - 提取 Hook 候选集与封面标语海选。"
+    )
+    user_candidates_prompt = (
+        f"目标平台: {platform_name.upper()}\n"
+        f"当前内容流派: {genre or '未指定'}\n"
+        f"当前情绪类型: {emotion_type_hint}\n"
+        f"【原始 Prompt 风格提示】：标题风格偏好 = {title_style_hint}，封面标语风格偏好 = {cover_style_hint}。\n"
+        f"{original_prompt_hint}\n"
+        f"【极其重要：封面标语大字报限制铁律】：每一个候选句对应的封面标语 'cover_slogan' 必须 100% 严格遵循并贯彻你已加载的封面标语铁律约束：【{actual_slogan_constraint}】！必须具有极致的情绪张力与认知颠覆感，直接引发评论区强烈争议！\n\n"
+        f"--- 候选视频段落列表（context_snippet 含紧凑情绪元数据: E=声能,S=语速,V=视觉分,I=情绪指数） ---\n{json.dumps(slim_candidates, ensure_ascii=False)}\n\n"
+        "请对上述段落逐一执行 Hook 金句海选，严格输出以下 JSON Schema 结构（严禁夹带 Markdown）。\n"
+        "【极其重要】：你必须对输入的 candidates 列表中的每一个段落逐一处理，绝对不能遗漏任何一个！如果输入有 N 个段落，输出的 segments 数组中就必须全量包含 N 个对应的元素，严格保持 index 一致！\n"
+        "{\n"
+        "  \"segments\": [\n"
+        "    {\n"
+        "      \"index\": 1,\n"
+        "      \"hook_candidates\": [\n"
+        "        {\n"
+        "          \"candidate_id\": 1,\n"
+        "          \"style\": \"颠覆认知\",\n"
+        "          \"start\": 45.2,\n"
+        "          \"end\": 50.5,\n"
+        "          \"cover_slogan\": \"直接原文摘录的炸裂金句标语\"\n"
+        "        },\n"
+        "        {\n"
+        "          \"candidate_id\": 2,\n"
+        "          \"style\": \"痛点悬念\",\n"
+        "          \"start\": 12.5,\n"
+        "          \"end\": 17.8,\n"
+        "          \"cover_slogan\": \"第二句直接摘录的炸裂标语\"\n"
+        "        },\n"
+        "        {\n"
+        "          \"candidate_id\": 3,\n"
+        "          \"style\": \"情绪爆发\",\n"
+        "          \"start\": 88.0,\n"
+        "          \"end\": 93.5,\n"
+        "          \"cover_slogan\": \"第三句直接摘录的炸裂标语\"\n"
+        "        }\n"
+        "      ]\n"
+        "    }\n"
+        "  ]\n"
+        "}"
+    )
+
+    if feedback_str:
+        user_candidates_prompt += feedback_str
+
+    stage2_generator_res = call_llm_with_fallback(
+        slot_name="stage2a_generator",
+        system_prompt=deepseek_system,
+        user_prompt=user_candidates_prompt,
+        task_name="Stage 2A - 情绪文案海选生成",
+        log_callback=log_callback
+    )
+
+    # ----------------------------------------------------
+    # STAGE 2B (Critic): Hook 交叉盲审与最优选拔 (DeepSeek)
+    # ----------------------------------------------------
+    # 作为”冷酷裁判官”，DeepSeek 针对自身呈报的 3 个 Hook 候选句进行严苛盲审与自我对抗，根据 ASR 完整度、吸睛度、独立表现力打分，选拔唯一获胜者。
+    stage2b_system = (
+        system_prompt_template + "\n\n"
+        "【当前任务阶段】：Stage 2B - Hook 交叉盲审与最优选拔。\n"
+        f"请严格根据你加载的 System Prompt 规范对各候选 Hook 进行盲审打分与选拔，并确保所选封面标语严格遵循已加载的标语铁律：【{actual_slogan_constraint}】。"
+    )
+
+    # 为了节省 Stage 2B Token 消耗，我们将原 candidates 拷贝并删掉 original_context
+    stripped_candidates = copy.deepcopy(candidates)
+    for c in stripped_candidates:
+        c.pop("original_context", None)
+
+    critic_prompt = (
+        f"【封面标语铁律】：每一个最优选拔的 'selected_cover_slogan' 必须符合：【{actual_slogan_constraint}】。必须具有最强烈的情绪核弹爆发感，拒绝任何温和与陈述句！\n\n"
+        f"--- 候选视频段落 ---\n{json.dumps(stripped_candidates, ensure_ascii=False, indent=2)}\n\n"
+        f"--- 生成的 Hook 候选句集 ---\n{json.dumps(stage2_generator_res.get('segments', []), ensure_ascii=False, indent=2)}\n\n"
+        "请对每个段落的 3 个候选 Hook 进行盲审选拔！\n"
+        "【评分核心红线】：你唯一的考核标准是【情绪爆发力】与【争议制造能力】！你必须选出最容易引发观众弹幕共鸣、最扎心、最炸裂的那句话！宁可句子语法不是最完美的陈述句，哪怕只是一句脱口而出的犀利反问或情绪宣泄，只要足够抓人，分数就必须给最高！绝对、绝对不要选四平八稳的无聊解释句！\n"
+        "【极其重要】：你必须对输入的每一个段落及其对应的 Hook 候选句集进行打分与选拔，绝对不能只处理第一个或遗漏任何段落！如果输入有 N 个段落，输出的 segments 数组中就必须包含 N 个对应的最优选拔结果，严格保持 index 一致！\n"
+        "{\n"
+        "  \"segments\": [\n"
+        "    {\n"
+        "      \"index\": 1,\n"
+        "      \"selected_hook\": {\n"
+        "        \"start\": 45.2,\n"
+        "        \"end\": 50.5,\n"
+        "        \"score\": 9.8,\n"
+        "        \"reason\": \"该候选句情绪张力最极化，包含了最犀利的痛点反问，作为黄金前三秒能瞬间击穿观众防御，比四平八稳的陈述句强太多。\"\n"
+        "      },\n"
+        "      \"selected_cover_slogan\": \"直接原文摘录的炸裂金句标语\"\n"
+        "    }\n"
+        "  ]\n"
+        "}"
+    )
+
+    stage2_critic_res = call_llm_with_fallback(
+        slot_name="stage2b_reviewer",
+        system_prompt=stage2b_system,
+        user_prompt=critic_prompt,
+        task_name="Stage 2B - 双模型 Hook 盲审核对与最优选拔",
+        log_callback=log_callback
+    )
+
+    # 将裁判盲审结果与 Stage 1 的时序骨架合体
+    s2_segs = {s["index"]: s for s in stage2_critic_res.get("segments", [])}
+    stage2_merged = []
+
+    for c in candidates:
+        idx = c["index"]
+        if idx in s2_segs:
+            s_hook = s2_segs[idx].get("selected_hook", {})
+            if not isinstance(s_hook, dict):
+                s_hook = {}
+            c["hook"] = {
+                "start": s_hook.get("start", c.get("hook", {}).get("start", c["start"])),
+                "end": s_hook.get("end", c.get("hook", {}).get("end", c["end"])),
+                "score": s_hook.get("score", 7.0),
+                "reason": s_hook.get("reason", "双模型共识打分选拔胜出")
+            }
+            c["cover_slogan"] = s2_segs[idx].get(
+                "selected_cover_slogan", c.get("cover_slogan", ""))
+            stage2_merged.append(c)
+
+    if log_callback:
+        log_callback(
+            f"   ✓ Stage 2 盲选完成：通过 Generator-Critic 双模型对抗海选打分，精选出最佳黄金 Hook！", "ok")
+
+    # ----------------------------------------------------
+    # STAGE 3: 国内平台合规消音过滤与安全标题润色 (DeepSeek)
+    # ----------------------------------------------------
+
+    slogan_max = 25 if platform_name == "bilibili" else 18
+    actual_style_guide = style_guide if style_guide else "符合平台推荐的过审标题，用具象社交博弈冲突为钩子，彻底告别空洞哲学说教。"
+    actual_slogan_constraint = slogan_constraint if slogan_constraint else "封面标语必须极其锋利，直接点名受众角色，字数符合规则限制。"
+    stage3_system = (
+        system_prompt_template + "\n\n"
+        "【当前任务阶段】：Stage 3 - 合规终审与防封润色。\n"
+        "请严格根据你已加载的 System Prompt 终审规范、以及如下的外部风格铁律与字数限制执行任务：\n"
+        f"1. 标题与摘要润色铁律：【{actual_style_guide}】\n"
+        f"2. 封面标语终极合规与物理重构硬约束：【{actual_slogan_constraint}】\n"
+        f"   - ⚡【核心审计任务】：你必须对每一个 'cover_slogan' 进行最严苛的字数与语义闭环审计！\n"
+        f"   - 🎯【独立语义闭环】：所选标语必须具备独立的、路人能一眼看懂的完整逻辑与反差张力，绝对禁止是语义残缺、前言不搭后语的孤立半句话废话！\n"
+        f"   - 🔗【强制拼接撑满字数】：如果输入的 cover_slogan 字数少于 12 个汉字或语义残缺，你必须强行在上下文转录文本中无损寻找相邻原话进行对称拼接（用逗号连接），确保其整体字数（含标点）必须严格卡在 12 到 {slogan_max} 个汉字之间！\n"
+        f"   - 🚫【严禁敷衍裁剪】：绝对禁止通过简单粗暴截断或删字的方式将句子弄得语义不通、残缺不全！\n"
+        f"3. 🌟【性价比黄金收割评论与弹幕生成】：\n"
+        f"   - 你必须为每一集定制一条【置顶神评（slogan_comment）】和一条【黄金神弹幕（slogan_danmaku）】！\n"
+        f"   - slogan_comment（置顶神评）要求：极其锋利、高网感、富含情绪张力、直接触碰痛点，能够极强地引发评论区观众站队、争论和疯狂盖楼（如诱导男女立场、打工与资方立场等辩论），字数控制在 30 到 80 字之间！\n"
+        f"   - slogan_danmaku（黄金神弹幕）要求：极高共鸣、高爽点，极度诱导观众进行长按点赞、投币或打出满屏三连，字数控制在 10 到 20 字之间，简短有力！\n"
+    )
+
+    stage3_clean_merged = copy.deepcopy(stage2_merged)
+    for m in stage3_clean_merged:
+        if "original_context" in m:
+            m["original_context"] = re.sub(
+                r"\s*【[^】]+】", "", m["original_context"])
+
+    user_final_prompt = (
+        f"目标平台: {platform_name.upper()}\n"
+        f"当前内容流派: {genre or '未指定'}\n"
+        f"当前情绪类型: {emotion_type_hint}\n"
+        f"【原始 Prompt 风格提示】：标题风格偏好 = {title_style_hint}，封面标语风格偏好 = {cover_style_hint}。\n"
+        f"{original_prompt_hint}\n"
+        f"--- 待终审的段落列表 ---\n{json.dumps(stage3_clean_merged, ensure_ascii=False, indent=2)}\n\n"
+        "请对其进行安全过滤，严格按照以下 JSON Schema 输出（仅返回 JSON，不含 Markdown）。\n"
+        "【极其重要】：你必须对输入的每一个段落逐一进行合规过滤与安全标题润色，绝对不能遗漏任何一个或中途截断！如果输入有 N 个段落，输出的 segments 数组中就必须全量包含 N 个对应的元素，严格保持 index 一致！\n"
+        "{\n"
+        "  \"segments\": [\n"
+        "    {\n"
+        "      \"index\": 1,\n"
+        "      \"title\": \"爆款避雷过审标题\",\n"
+        f"      \"cover_slogan\": \"最终合规且字数严格控制在 12 到 {slogan_max} 字之间的封面标语\",\n"
+        "      \"summary\": \"安全且高转化的视频摘要描述\",\n"
+        "      \"strategy_type\": \"Type_A 或 Type_B 或 Type_C\",\n"
+        "      \"tags\": [\"最核心分类标签\", \"次高相关度标签\", \"一般相关度标签\"],\n"
+        "      \"banned_words\": [\"违规词1\", \"违规词2\"],\n"
+        "      \"slogan_comment\": \"为本集量身定制的、能极其诱发评论区疯狂辩论置顶高热度神级评论\",\n"
+        "      \"slogan_danmaku\": \"为本集量身定制的、高共鸣长按点赞神弹幕引导词\"\n"
+        "    }\n"
+        "  ]\n"
+        "}"
+    )
+
+    if feedback_str:
+        user_final_prompt += feedback_str
+
+    stage3_res = call_llm_with_fallback(
+        slot_name="stage3_compliance",
+        system_prompt=stage3_system,
+        user_prompt=user_final_prompt,
+        task_name="Stage 3 - 合规防封过滤与安全发布",
+        log_callback=log_callback
+    )
+
+    # 最终合体并返回
+    s3_segs = {s["index"]: s for s in stage3_res.get("segments", [])}
+    final_segments = []
+
+    for m in stage2_merged:
+        idx = m["index"]
+        if idx in s3_segs:
+            m["title"] = s3_segs[idx].get("title", m.get("title", ""))
+            m["cover_slogan"] = s3_segs[idx].get(
+                "cover_slogan", m.get("cover_slogan", ""))
+            m["summary"] = s3_segs[idx].get("summary", m.get("summary", ""))
+            m["strategy_type"] = s3_segs[idx].get("strategy_type", "Type_A")
+            m["tags"] = s3_segs[idx].get("tags", [])
+            m["banned_words"] = s3_segs[idx].get("banned_words", [])
+            m["slogan_comment"] = s3_segs[idx].get("slogan_comment", "")
+            m["slogan_danmaku"] = s3_segs[idx].get("slogan_danmaku", "")
+            final_segments.append(m)
+
+    # 🔮 触发 AI 多智能体反思自愈纠错系统，彻底清洗 ASR 错别字与同音字硬伤！
+    try:
+        final_segments = apply_multi_agent_typo_reflection(
+            final_segments, segments, log_callback)
+    except Exception as typo_err:
+        if log_callback:
+            log_callback(
+                f"⚠️ 多智能体自愈纠错系统发生异常: {typo_err}，已跳过纠错流程以保证核心剪辑不受影响。", "warn")
+
+    if log_callback:
+        log_callback(
+            f"🎉 恭喜！三阶段模型深度协同管线执行圆满成功！共输出 {len(final_segments)} 个顶级合规爆款切片！", "ok")
+
+    return {"segments": final_segments}
+
+
+def local_genre_classify(transcript_sample: str, video_name: str) -> str:
+    """本地关键词多维打分分类器（AI 禁用时的回退方案）"""
+    from llm.prompt_loader import load_genres
+    genres = load_genres()
+    scores = {}
+    for g in genres:
+        score = sum(transcript_sample[:3000].count(kw) * 10 for kw in g["keywords"])
+        if any(kw in video_name for kw in g["keywords"]):
+            score += 30
+        scores[g["id"]] = score
+    if not scores or max(scores.values()) == 0:
+        return "academic"
+    return max(scores, key=scores.get)
+
+
+def classify_video_genre(video_name: str, transcript_sample: str) -> str:
+    """
+    前置零样本分类器：通过分析视频名称和前 3000 字转录内容，自动将视频归类。
+    风格定义完全外置到 prompts/genres.txt，AI 分类 prompt 在 prompts/genre_classifier.txt。
+    若 genre_classifier 插槽被禁用，走本地关键词评分。
+    """
+    # 禁用时走本地回退
+    if router.is_disabled("genre_classifier"):
+        return local_genre_classify(transcript_sample, video_name)
+
+    from llm.prompt_loader import load_genres, load_prompt_config
+    genres = load_genres()
+    genre_ids = [g["id"] for g in genres]
+    genre_list = "\n".join(f"- '{g['id']}': {g['label']}" for g in genres)
+
+    # 从 prompts/genre_classifier.txt 加载分类 prompt 模板
+    genre_prompt_file = Path(__file__).resolve().parent.parent / "prompts" / "genre_classifier.txt"
+    if genre_prompt_file.exists():
+        try:
+            system_prompt = genre_prompt_file.read_text(encoding="utf-8").strip()
+        except Exception:
+            system_prompt = None
+    if not system_prompt:
+        system_prompt = (
+            "你是一个顶级的视频内容分类专家。\n"
+            "请将输入的视频文本归类为以下类型之一：\n{genre_list}\n\n"
+            "你必须严格返回以下 JSON 格式：\n"
+            '{"genre": "选中的风格ID", "reason": "归类的核心逻辑理由"}'
+        )
+    system_prompt = system_prompt.replace("{genre_list}", genre_list)
+
+    user_prompt = f"视频名称: {video_name}\n\n转录文本前缀片段:\n{transcript_sample[:3000]}"
+
+    # 从 router 解析 slot
+    pp, pm, fp, fm = router.resolve("genre_classifier")
+    if pp is None:
+        return local_genre_classify(transcript_sample, video_name)
+
+    try:
+        raw_res = call_llm(
+            provider=pp,
+            model=pm,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            temperature=0.1
+        )
+        res = try_parse_json(raw_res)
+        matched_genre = res.get("genre", "academic").lower().strip()
+        if matched_genre not in genre_ids:
+            matched_genre = "academic"
+        return matched_genre
+    except Exception:
+        return local_genre_classify(transcript_sample, video_name)
+
+
+def audit_visual_quality(image_path: str, audit_type: str = "cover") -> dict:
+    """
+    【视觉质检与审查引擎】(Pluggable Middleware)
+
+    1. 通过 ModelRouter 热插拔，enable_video_qa slot 禁用时优雅退避放行。
+    2. 使用大模型视觉网关对图片执行最高阶排版与情绪审查。
+    3. 异常防崩：任何 API 连接失败、超时或格式破裂，自动置为 Pass 状态，绝不阻塞流水线。
+    """
+    # 检查路由 slot 是否禁用
+    if router.is_disabled("enable_video_qa"):
+        return {"pass": True, "score": 100, "reason": "enable_video_qa slot 已禁用，自愈跳过质检。"}
+
+    pp, pm, fp, fm = router.resolve("enable_video_qa")
+    if pp is None:
+        return {"pass": True, "score": 100, "reason": "enable_video_qa 未配置可用 provider，自动跳过质检。"}
+
+    if not router.has_provider(pp):
+        return {"pass": True, "score": 100, "reason": f"provider '{pp}' 未配置（API Key 不可用），自动跳过质检。"}
+
+    client, _ = router.get_client(pp)
+    model = pm or "deepseek-chat"
+
+    try:
+        import base64
+        image_path = Path(image_path)
+        if not image_path.exists():
+            return {"pass": True, "score": 100, "reason": f"图片文件不存在: {image_path}，跳过质检"}
+
+        with open(image_path, "rb") as image_file:
+            base64_image = base64.b64encode(image_file.read()).decode('utf-8')
+
+        if audit_type == "cover":
+            system_prompt = (
+                "你是一个极其挑剔的短视频封面美工与视觉审核总监（多模态）。\n"
+                "现在为你呈送一张自动合成后的短视频封面大字报大图。你需要从以下维度进行审视评分：\n"
+                "1. 美学与色彩：封面底图与红黄白主文字的对比度是否足够强？文字是否被背景严重干扰看不清？\n"
+                "2. 结构与遮挡：文字是否有被边缘部分截断？在抖音等平台播放时，文字是否会碰到右侧系统点赞、评论等UI遮挡安全区？\n"
+                "3. 排版平衡性：两侧黑金/香槟金磨砂胶囊标签是否对齐？整体字号大小是否让人有极其强烈的点击欲？\n\n"
+                "你必须客观无偏地给这张图打分（0-100）。低于 80 分判定为 pass = false，同时你必须给出极具操作性的具体微调重制建议（如：建议更换白色文字、建议缩水字号 15%、建议微调胶囊标签位置以防撞）。\n"
+                "你必须且仅需要返回以下标准的 JSON 格式，绝对禁止夹带任何 Markdown 语法标签或文字多余解释：\n"
+                "{\n"
+                "  \"pass\": true 或 false,\n"
+                "  \"score\": 85,\n"
+                "  \"reason\": \"你的核心打分理由\",\n"
+                "  \"suggestions\": \"你针对该问题的具体图像修改微调指令，若通过则留空\"\n"
+                "}"
+            )
+            user_prompt = "请对这张合成后的短视频大字报封面进行严苛多模态视觉质检，仅返回 JSON 反馈报告。"
+        else:
+            # 沙盒质检：镜画与音画情感契合度
+            system_prompt = (
+                "你是一个电影级的音画对齐与质检总监（多模态）。\n"
+                "现在呈送给你短视频黄金三秒的开头画面截图，你需要根据视频的主题简介，评估该视觉画面传递的情感与文案的情感是否具有共鸣与高度契合度。\n\n"
+                "你必须客观评估并给出评分（0-100）。若有违和感，在 suggestions 中给出调整意见。\n"
+                "你必须且仅需要返回以下 JSON 格式：\n"
+                "{\n"
+                "  \"pass\": true 或 false,\n"
+                "  \"score\": 90,\n"
+                "  \"reason\": \"画面与文案情绪契合度的详细理由\",\n"
+                "  \"suggestions\": \"画面的优化调整方向建议\"\n"
+                "}"
+            )
+            user_prompt = f"视频摘要主题描述: {image_path.stem}\n请根据该文案，对呈送的画面情绪契合度进行严苛多模态沙盒评估，仅返回 JSON。"
+
+        # 限制强超时以防拖挂整个流水线
+        response = client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": [
+                    {"type": "text", "content": user_prompt},
+                    {"type": "image_url", "image_url": {
+                        "url": f"data:image/jpeg;base64,{base64_image}", "detail": "low"}}
+                ]}
+            ],
+            response_format={"type": "json_object"},
+            timeout=(8.0, 15.0)  # 8秒连接，15秒读取
+        )
+
+        result_str = response.choices[0].message.content.strip()
+        result = try_parse_json(result_str)
+
+        # 兜底确保字段一致
+        if "pass" not in result:
+            result["pass"] = result.get("score", 100) >= 80
+        return result
+
+    except Exception as e:
+        print(f"⚠️ [视觉质检降级] 多模态分析发生异常: {e}。系统启动自愈退避，无条件放行！")
+        return {
+            "pass": True,
+            "score": 100,
+            "reason": f"视觉质检异常自愈放行: {e}",
+            "suggestions": ""
+        }

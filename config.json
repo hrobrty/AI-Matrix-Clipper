@@ -1,0 +1,119 @@
+{
+  "__meta_info": {
+    "title": "视频切片自动流水线全局配置文件",
+    "version": "2.0.0",
+    "instruction": "开源版，仅 Tier 1（DeepSeek 单模型 + 截图封面）"
+  },
+  "commercial_tier_comment": "运营等级: 1=轻量入門（DeepSeek 单模型 + 截图封面，月成本≈￥25）",
+  "commercial_tier": 1,
+  "_tier_params_help": {
+    "commercial_mode": "true=仅 DeepSeek（省钱）",
+    "ai_bg_cover": "AI 生图做封面底图的概率: 0.0=纯截图（开源版默认）",
+    "enable_cover_qa": "AI 封面质检（开源版默认关闭）",
+    "emotional_color": "封面情绪色判定（开源版默认关闭）",
+    "ai_cover_design": "AI 设计封面提示词（开源版默认关闭）",
+    "enable_video_qa": "AI 音画质检（开源版默认关闭）",
+    "genre_classifier": "内容流派分类（开源版默认关闭）"
+  },
+  "tier_presets": {
+    "1": {
+      "_label": "轻量入門 — 个体创作者，粉丝<1K",
+      "_why": "单模型全链路+截图封面，零额外AI成本，只烧DeepSeek",
+      "commercial_mode": true,
+      "ai_bg_cover": 0.0,
+      "enable_cover_qa": false,
+      "emotional_color": false,
+      "ai_cover_design": false,
+      "enable_video_qa": false,
+      "genre_classifier": false,
+      "min_samples_to_optimize": 10
+    }
+  },
+  "target_platforms_comment": "发布平台。可选: 'bilibili', 'douyin'",
+  "target_platforms": [
+    "bilibili"
+  ],
+  "whisper": {
+    "model": "small",
+    "device": "cpu",
+    "compute_type": "int8"
+  },
+  "platform_configs": {
+    "bilibili": {
+      "seg_min": 90,
+      "seg_max": 600,
+      "hook_min": 3,
+      "hook_max": 8,
+      "speed_rate": "1.02",
+      "folder_name": "bilibili"
+    }
+  },
+  "_subtitle_profiles_help": {
+    "mode": "off=关闭 / cn=仅中文 / en=仅英文 / bilingual=中英双语",
+    "font_cn": "中文字体: heiti/songti/kaiti/fangsong/lishu",
+    "font_en": "英文字体: arial/arial-bold/times-new-roman/courier-new",
+    "cn_size": "中文字号(px)",
+    "en_size": "英文字号(px)",
+    "max_chars": "中文单行最大字符数",
+    "margin_bottom": "距底边距离(px)",
+    "outline": "描边粗细(px)"
+  },
+  "subtitle_profiles": {
+    "bilibili": {
+      "mode": "bilingual",
+      "font_cn": "songti",
+      "font_en": "arial",
+      "cn_size": 46,
+      "en_size": 32,
+      "max_chars": 18,
+      "margin_bottom": 45,
+      "outline": 2.0
+    }
+  },
+  "model_routing": {
+    "_slots_help": {
+      "stage1_timeline": "S1 时序初筛: 分析视频字幕，找出情绪波峰/冲突/高潮段落边界",
+      "stage2a_generator": "S2A 创意生成: 为每段切片海选3个不同风格的黄金Hook句+封面Slogan",
+      "stage2b_reviewer": "S2B 盲审裁判: 对3个Hook交叉盲审打分，挑出最高分作为最终片头",
+      "stage3_compliance": "S3 合规终审: 敏感词拦截+违禁消音+生成平台安全的推荐标题/简介/标签",
+      "brand_tagging": "画像打标: 为每个切片生成3-5个受众画像标签(如'做题家,两性心理')",
+      "asr_typo_fix": "字幕纠错: 修正Whisper转录的错别字和同音词"
+    },
+    "stage1_timeline": {
+      "provider": "deepseek",
+      "model": "deepseek-reasoner"
+    },
+    "stage2a_generator": {
+      "provider": "deepseek",
+      "model": "deepseek-chat"
+    },
+    "stage2b_reviewer": {
+      "provider": "deepseek",
+      "model": "deepseek-reasoner"
+    },
+    "stage3_compliance": {
+      "provider": "deepseek",
+      "model": "deepseek-chat"
+    },
+    "brand_tagging": {
+      "provider": "deepseek",
+      "model": "deepseek-chat"
+    },
+    "genre_classifier": {
+      "provider": "deepseek",
+      "model": "deepseek-chat"
+    },
+    "asr_typo_fix": {
+      "provider": "deepseek",
+      "model": "deepseek-chat"
+    }
+  },
+  "providers": {
+    "deepseek": {
+      "base_url": "https://api.deepseek.com",
+      "api_key_env": "DEEPSEEK_API_KEY",
+      "default_model": "deepseek-chat",
+      "reasoner_model": "deepseek-reasoner"
+    }
+  }
+}

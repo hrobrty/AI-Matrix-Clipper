@@ -1,0 +1,10 @@
+faster-whisper>=1.0.0
+python-dotenv
+openai>=1.0.0
+numpy
+yt-dlp
+bilibili-api-python
+qrcode
+jieba
+Pillow
+zhconv

@@ -1,0 +1,26 @@
+[
+  {
+    "id": "academic",
+    "label": "学术/商业讲座"
+  },
+  {
+    "id": "talkshow",
+    "label": "脱口秀/情感吐槽"
+  },
+  {
+    "id": "interview",
+    "label": "深度访谈/播客"
+  },
+  {
+    "id": "ecommerce",
+    "label": "直播带货/产品推荐"
+  },
+  {
+    "id": "livechat",
+    "label": "直播互动聊天"
+  },
+  {
+    "id": "vlog",
+    "label": "生活Vlog/日常记录"
+  }
+]
