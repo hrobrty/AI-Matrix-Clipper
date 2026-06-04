@@ -891,11 +891,11 @@ def main():
     for i, a in enumerate(sys.argv):
         if a == "--tier" and i + 1 < len(sys.argv):
             os.environ["VIDEO_CLIPPER_TIER"] = sys.argv[i + 1]
+            break
     # 开源版限制：仅 Tier 1 可用
     if os.environ.get("VIDEO_CLIPPER_TIER", "1") not in ("1", ""):
         print("[开源版] --tier 仅支持 1（基础版）。Tier 2/3 需 OmniMatrix-Pro 完整版。")
         sys.exit(1)
-            break
 
     # 过滤掉命令行标记，避免污染视频路径解析
     args_filtered = [a for a in sys.argv[1:] if a not in (

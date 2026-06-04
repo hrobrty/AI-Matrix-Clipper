@@ -15,11 +15,13 @@ load_dotenv()
 # ==========================================
 
 # ── DeepSeek 客户端（开源版唯一 LLM 引擎） ──
+_ds_key = os.getenv("DEEPSEEK_API_KEY")
 DEEPSEEK_CLIENT = OpenAI(
-    api_key=os.getenv("DEEPSEEK_API_KEY"),
+    api_key=_ds_key if _ds_key else "sk-no-key",
     base_url=os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
 )
 DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+HAS_API_KEY = bool(_ds_key)
 
 
 # ==========================================
@@ -1215,8 +1217,9 @@ def local_genre_classify(transcript_sample: str, video_name: str) -> str:
     genres = load_genres()
     scores = {}
     for g in genres:
-        score = sum(transcript_sample[:3000].count(kw) * 10 for kw in g["keywords"])
-        if any(kw in video_name for kw in g["keywords"]):
+        keywords = g.get("keywords", [])
+        score = sum(transcript_sample[:3000].count(kw) * 10 for kw in keywords)
+        if any(kw in video_name for kw in keywords):
             score += 30
         scores[g["id"]] = score
     if not scores or max(scores.values()) == 0:
