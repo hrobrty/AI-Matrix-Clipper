@@ -28,15 +28,17 @@ def _discover_models(api_key: str, base_url: str) -> tuple:
     """通过 /v1/models 接口自动发现可用模型，按关键词分类。
 
     返回 (default_model, reasoner_model)，失败返回 (None, None)。
-    结果缓存到 data/.model_cache.json，有效期 1 小时。
+    每个 provider 独立缓存到 data/.model_cache_{hash}.json，有效期 1 小时。
     """
     if not api_key:
         return None, None
 
+    import hashlib
     cache_dir = Path(__file__).resolve().parent.parent / "data"
-    cache_file = cache_dir / ".model_cache.json"
+    url_hash = hashlib.md5(base_url.encode()).hexdigest()[:8]
+    cache_file = cache_dir / f".model_cache_{url_hash}.json"
 
-    # 读缓存
+    # 读缓存（按 base_url 隔离，避免不同 provider 串数据）
     if cache_file.exists():
         try:
             cache = json.loads(cache_file.read_text())
