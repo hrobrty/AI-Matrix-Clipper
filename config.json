@@ -33,10 +33,23 @@
   "target_platforms": [
     "bilibili"
   ],
+  "_whisper_help": {
+    "model": "模型尺寸: tiny/small/medium/large（越大越准，越吃资源）",
+    "device": "推理设备: cpu/cuda",
+    "compute_type": "量化精度: int8（CPU推荐）/ float16（GPU推荐）/ float32"
+  },
   "whisper": {
     "model": "small",
     "device": "cpu",
     "compute_type": "int8"
+  },
+  "_platform_configs_help": {
+    "seg_min": "最短切片时长(秒)",
+    "seg_max": "最长切片时长(秒)",
+    "hook_min": "Hook 片头最短时长(秒)",
+    "hook_max": "Hook 片头最长时长(秒)",
+    "speed_rate": "全局视频变速倍率（1.0=原速）",
+    "folder_name": "输出子目录（共用目录可合并双平台剪辑）"
   },
   "platform_configs": {
     "bilibili": {
