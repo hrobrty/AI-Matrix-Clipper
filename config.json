@@ -80,32 +80,25 @@
       "asr_typo_fix": "字幕纠错: 修正Whisper转录的错别字和同音词"
     },
     "stage1_timeline": {
-      "provider": "deepseek",
-      "model": "deepseek-chat"
+      "provider": "deepseek"
     },
     "stage2a_generator": {
-      "provider": "deepseek",
-      "model": "deepseek-chat"
+      "provider": "deepseek"
     },
     "stage2b_reviewer": {
-      "provider": "deepseek",
-      "model": "deepseek-chat"
+      "provider": "deepseek"
     },
     "stage3_compliance": {
-      "provider": "deepseek",
-      "model": "deepseek-chat"
+      "provider": "deepseek"
     },
     "brand_tagging": {
-      "provider": "deepseek",
-      "model": "deepseek-chat"
+      "provider": "deepseek"
     },
     "genre_classifier": {
-      "provider": "deepseek",
-      "model": "deepseek-chat"
+      "provider": "deepseek"
     },
     "asr_typo_fix": {
-      "provider": "deepseek",
-      "model": "deepseek-chat"
+      "provider": "deepseek"
     }
   },
   "providers": {

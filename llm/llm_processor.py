@@ -24,6 +24,60 @@ DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
 HAS_API_KEY = bool(_ds_key)
 
 
+def _discover_models(api_key: str, base_url: str) -> tuple:
+    """通过 /v1/models 接口自动发现可用模型，按关键词分类。
+
+    返回 (default_model, reasoner_model)，失败返回 (None, None)。
+    结果缓存到 data/.model_cache.json，有效期 1 小时。
+    """
+    if not api_key:
+        return None, None
+
+    cache_dir = Path(__file__).resolve().parent.parent / "data"
+    cache_file = cache_dir / ".model_cache.json"
+
+    # 读缓存
+    if cache_file.exists():
+        try:
+            cache = json.loads(cache_file.read_text())
+            if time.time() - cache.get("ts", 0) < 3600:
+                return cache.get("default_model"), cache.get("reasoner_model")
+        except Exception:
+            pass
+
+    # 调 API 发现
+    try:
+        client = OpenAI(api_key=api_key, base_url=base_url)
+        resp = client.models.list()
+        ids = [m.id for m in resp.data]
+        if not ids:
+            return None, None
+    except Exception:
+        return None, None
+
+    # 分类：常规模型 vs 推理模型
+    chat_kw = ("chat", "v3")
+    reasoner_kw = ("reasoner",)
+
+    chat_models = [m for m in ids if any(k in m.lower() for k in chat_kw)]
+    reasoner_models = [m for m in ids if any(k in m.lower() for k in reasoner_kw)]
+
+    default = chat_models[0] if chat_models else ids[0]
+    reasoner = reasoner_models[0] if reasoner_models else None
+
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(json.dumps({
+            "default_model": default,
+            "reasoner_model": reasoner,
+            "ts": time.time()
+        }, ensure_ascii=False))
+    except Exception:
+        pass
+
+    return default, reasoner
+
+
 # ==========================================
 # 商业等级预设覆写器
 # ==========================================
@@ -60,12 +114,28 @@ class ModelRouter:
         self._load_config()
 
     def _load_config(self):
-        # 1. 内置 DeepSeek（始终可用）
+        # 1. 内置 DeepSeek（始终可用），自动发现模型优先后 env 后硬编码兜底
         ds_key = os.getenv("DEEPSEEK_API_KEY")
+        ds_base = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
+
+        # 自动发现模型（缓存 1h），失败静默回退
+        discovered_default, discovered_reasoner = _discover_models(ds_key, ds_base)
+
+        default_model = (
+            discovered_default
+            or os.getenv("DEEPSEEK_MODEL")
+            or "deepseek-chat"
+        )
+        reasoner_model = (
+            discovered_reasoner
+            or os.getenv("DEEPSEEK_REASONER_MODEL")
+            or None  # None = 无独立推理模型，全用 default_model
+        )
+
         self._providers["deepseek"] = {
             "client": DEEPSEEK_CLIENT,
-            "default_model": DEEPSEEK_MODEL,
-            "reasoner_model": os.getenv("DEEPSEEK_REASONER_MODEL", "deepseek-reasoner"),
+            "default_model": default_model,
+            "reasoner_model": reasoner_model,
             "api_key_env": "DEEPSEEK_API_KEY"
         }
 
@@ -153,10 +223,12 @@ class ModelRouter:
             f = slot_cfg.get("fallback", p)
             return (p["provider"], p["model"], f["provider"], f["model"])
 
-        # None → 推荐模式默认值
-        defaults = self._RECOMMENDED_DEFAULTS.get(slot_name)
-        if defaults:
-            return defaults
+        # None → 用 provider 的默认模型兜底
+        pinfo = self._providers.get(self._default_provider)
+        if pinfo:
+            return (self._default_provider, pinfo["default_model"],
+                    self._default_provider, pinfo["default_model"])
+        return (None, None, None, None)
 
         # 最终保底
         return ("deepseek", DEEPSEEK_MODEL, "deepseek", DEEPSEEK_MODEL)
