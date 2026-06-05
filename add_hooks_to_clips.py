@@ -85,7 +85,7 @@ def get_video_bitrate(video_path: str) -> str:
     except Exception:
         return "5M"
 
-def cut_segment(platform_name: str, video_path: str, start: float, end: float, out_path: str, words_data: list = None, mutes: list = None, is_hook: bool = False, full_segments: list = None, v_duration: float = 0.0, bitrate: str = "5M"):
+def cut_segment(platform_name: str, video_path: str, start: float, end: float, out_path: str, words_data: list = None, mutes: list = None, is_hook: bool = False, full_segments: list = None, v_duration: float = 0.0, bitrate: str = "5M", subtitle_en: str = ""):
     """
     自适应物理切割、词级时间戳吸附与防封重度音频混淆压制引擎
     """
@@ -117,7 +117,8 @@ def cut_segment(platform_name: str, video_path: str, start: float, end: float, o
     if subtitle_mode != "off" and full_segments:
         try:
             from rendering.subtitle_renderer import generate_ass
-            ass_content = generate_ass(words_data, full_segments, safe_start, safe_end, mode=subtitle_mode, platform_name=platform_name)
+            # Gemini 修复：将从 JSON 解包的英文字幕 subtitle_en 透传给 generate_ass，打通英文字幕的压制与烧录流程
+            ass_content = generate_ass(words_data, full_segments, safe_start, safe_end, mode=subtitle_mode, platform_name=platform_name, subtitle_en=subtitle_en)
             if ass_content:
                 import tempfile
                 with tempfile.NamedTemporaryFile(mode="w", suffix=".ass", delete=False, encoding="utf-8") as f:
@@ -170,6 +171,7 @@ def cut_segment(platform_name: str, video_path: str, start: float, end: float, o
     
     # ── 声学迷彩 ASR 干扰与变速 ──
     speed_filter = f"atempo={cfg['speed_rate']}" if ENABLE_ANTI_BAN else ""
+    af_str = ""  # Gemini 修复：初始化 af_str 防止消音 if 分支下报 UnboundLocalError 错误
 
     # ── 区分绝对静音与违禁词消音 ──
     silence_intervals = []
@@ -367,6 +369,7 @@ def process_single_segment(seg: dict, platform_name: str, video_path: str, words
     hook_start = seg["hook_start"]
     hook_end = seg["hook_end"]
     banned_words = list(seg.get("banned_words", []))
+    subtitle_en = seg.get("subtitle_en", "")  # Gemini 修复：从元数据中解包出英文字幕段落并传递给 cut_segment 压制
     try:
         registry_file = Path(__file__).resolve().parent / "data" / "banned_words_registry.json"
         if registry_file.exists():
@@ -404,7 +407,7 @@ def process_single_segment(seg: dict, platform_name: str, video_path: str, words
 
         if hook_is_at_start:
             # Hook 在片头 → 只切一次正片，直接输出
-            cut_segment(platform_name, video_path, start, end, str(seg_tmp), words_data=words_data, mutes=mutes, is_hook=False, full_segments=full_segments, v_duration=v_duration, bitrate=bitrate)
+            cut_segment(platform_name, video_path, start, end, str(seg_tmp), words_data=words_data, mutes=mutes, is_hook=False, full_segments=full_segments, v_duration=v_duration, bitrate=bitrate, subtitle_en=subtitle_en)
             if final_path.exists(): final_path.unlink()
             seg_tmp.rename(final_path)
             print(f"  ✅ [{clip_num:02d}] [高潮已在开头] 吸附对齐成功，直接输出正片！")
@@ -414,8 +417,9 @@ def process_single_segment(seg: dict, platform_name: str, video_path: str, words
             hook_mutes = [m for m in mutes if aligned_hook_start <= m["start"] <= aligned_hook_end]
 
             with ThreadPoolExecutor(max_workers=2) as _cut_executor:
-                _f_main = _cut_executor.submit(cut_segment, platform_name, video_path, start, end, str(seg_tmp), words_data, mutes, False, full_segments, v_duration, bitrate)
-                _f_hook = _cut_executor.submit(cut_segment, platform_name, video_path, hook_start, hook_end, str(hook_tmp), words_data, hook_mutes, True, full_segments, v_duration, bitrate)
+                # Gemini 修复：透传 subtitle_en 确保 Hook 压制和主正片压制都带上英文翻译层
+                _f_main = _cut_executor.submit(cut_segment, platform_name, video_path, start, end, str(seg_tmp), words_data, mutes, False, full_segments, v_duration, bitrate, subtitle_en)
+                _f_hook = _cut_executor.submit(cut_segment, platform_name, video_path, hook_start, hook_end, str(hook_tmp), words_data, hook_mutes, True, full_segments, v_duration, bitrate, subtitle_en)
                 _f_main.result()
                 _f_hook.result()
             
