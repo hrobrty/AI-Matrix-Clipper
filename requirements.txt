@@ -6,6 +6,6 @@ yt-dlp==2026.3.17
 bilibili-api-python==17.4.1
 qrcode==8.2
 jieba==0.42.1
-Pillow==12.0.0
+Pillow==12.2.0
 zhconv==1.4.3
 opencv-python==4.10.0.84

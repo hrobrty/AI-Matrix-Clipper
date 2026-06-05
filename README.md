@@ -2,6 +2,8 @@
 
 一条命令把长视频变成 B站 爆款切片——AI 找爆点、剪片子、做封面、写标题、一键上传。
 
+> **License:** Apache 2.0 — 自由使用、修改、分发，保留版权声明即可。
+
 ## 快速开始
 
 ### 1. 装环境
@@ -13,6 +15,8 @@ pip install -r requirements.txt
 brew install ffmpeg    # macOS
 # Windows: 去 https://ffmpeg.org 下载
 ```
+
+> 启动时会自动检测 conda 环境和依赖版本，不一致会有提醒。
 
 ### 2. 配置 API Key
 

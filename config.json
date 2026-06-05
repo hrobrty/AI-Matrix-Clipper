@@ -1,23 +1,14 @@
 {
   "__meta_info": {
-    "title": "视频切片自动流水线全局配置文件",
-    "version": "2.0.0",
-    "instruction": "开源版，仅 Tier 1（DeepSeek 单模型 + 截图封面）"
+    "title": "AI-Matrix-Clipper 全局配置",
+    "version": "2.1.0",
+    "instruction": "开源版 — Tier 1 DeepSeek 单模型 + 截图封面，仅 B 站。修改 commercial_tier 即可切换运营等级，所有功能参数自动跟随。"
   },
-  "commercial_tier_comment": "运营等级: 1=轻量入門（DeepSeek 单模型 + 截图封面，月成本≈￥25）",
+  "commercial_tier_comment": "运营等级: 1=轻量入门(DeepSeek单模型+截图封面)",
   "commercial_tier": 1,
-  "_tier_params_help": {
-    "commercial_mode": "true=仅 DeepSeek（省钱）",
-    "ai_bg_cover": "AI 生图做封面底图的概率: 0.0=纯截图（开源版默认）",
-    "enable_cover_qa": "AI 封面质检（开源版默认关闭）",
-    "emotional_color": "封面情绪色判定（开源版默认关闭）",
-    "ai_cover_design": "AI 设计封面提示词（开源版默认关闭）",
-    "enable_video_qa": "AI 音画质检（开源版默认关闭）",
-    "genre_classifier": "内容流派分类（开源版默认关闭）"
-  },
   "tier_presets": {
     "1": {
-      "_label": "轻量入門 — 个体创作者，粉丝<1K",
+      "_label": "轻量入门 — 个体创作者，粉丝<1K，月成本≈￥25",
       "_why": "单模型全链路+截图封面，零额外AI成本，只烧DeepSeek",
       "commercial_mode": true,
       "ai_bg_cover": 0.0,
@@ -29,7 +20,25 @@
       "min_samples_to_optimize": 10
     }
   },
-  "target_platforms_comment": "发布平台。可选: 'bilibili', 'douyin'",
+  "_global_switches_help": {
+    "cache_expiration_days": "下载视频/临时文件保留天数，超期自动清理，0=永不清除",
+    "enable_anti_ban": "防封混淆开关 — 变速+画面微缩放+亮度对比度微调，降低搬运查重判定",
+    "enable_banned_word_muting": "违禁词消音开关 — 检测到敏感词时自动哔声屏蔽",
+    "enable_asr_auto_correct": "字幕自动纠错 — LLM修正Whisper错别字后再烧录，增加少量token消耗但大幅提升字幕质量",
+    "only_txt_metadata": "纯文本模式 — true=只生成JSON元数据（标题/封面语/标签），不实际切割渲染视频",
+    "subtitle_emotion_color": "情绪彩色字幕 — 每行字幕按语气自动匹配情绪颜色（关键字规则判定，零额外成本）",
+    "video_encoder": "视频编码器 — libx264(兼容性最好)/libx265(体积更小)/h264_videotoolbox(Mac硬件加速)"
+  },
+  "cache_expiration_days": 14,
+  "enable_anti_ban": true,
+  "enable_banned_word_muting": true,
+  "enable_asr_auto_correct": true,
+  "subtitle_emotion_color": true,
+  "subtitle_animations": true,
+  "simplify_chinese": true,
+  "only_txt_metadata": false,
+  "video_encoder": "libx264",
+  "_platforms_comment": "发布平台。开源版仅 bilibili",
   "target_platforms": [
     "bilibili"
   ],
@@ -49,7 +58,7 @@
     "hook_min": "Hook 片头最短时长(秒)",
     "hook_max": "Hook 片头最长时长(秒)",
     "speed_rate": "全局视频变速倍率（1.0=原速）",
-    "folder_name": "输出子目录（共用目录可合并双平台剪辑）"
+    "folder_name": "输出子目录"
   },
   "platform_configs": {
     "bilibili": {
@@ -74,12 +83,12 @@
   "subtitle_profiles": {
     "bilibili": {
       "mode": "bilingual",
-      "font_cn": "songti",
+      "font_cn": "heiti",
       "font_en": "arial",
-      "cn_size": 46,
-      "en_size": 32,
+      "cn_size": 50,
+      "en_size": 30,
       "max_chars": 18,
-      "margin_bottom": 45,
+      "margin_bottom": 100,
       "outline": 2.0
     }
   },
