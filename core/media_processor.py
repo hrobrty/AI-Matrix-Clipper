@@ -625,42 +625,42 @@ def extract_visual_dynamism_timeline(video_path: str, duration: float) -> list:
         # 极速下采样：缩放至 160x90，图像处理计算量减少 150 倍以上！
         prev_small = cv2.resize(prev_frame, (160, 90))
         prev_gray = cv2.cvtColor(prev_small, cv2.COLOR_BGR2GRAY)
-        
+
         frame_idx = step
         last_sec = 0
         last_score = 5.0
-        
+
         while frame_idx < total_frames:
             cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
             ret, frame = cap.read()
             if not ret:
                 break
-                
+
             small = cv2.resize(frame, (160, 90))
             gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
             diff = cv2.absdiff(gray, prev_gray)
             mean_diff = float(diff.mean())
-            
+
             # 归一化评分 (0-10)
             score = min(10.0, (mean_diff / 15.0) * 10.0)
             sec = int(frame_idx / fps)
-            
+
             # 填充时间线段
             if sec < len(timeline):
                 for s in range(last_sec, sec + 1):
                     if s < len(timeline):
                         timeline[s] = round(score, 1)
-                        
+
             last_sec = sec
             last_score = score
             prev_gray = gray
             frame_idx += step
-            
+
         # 补全尾部
         if last_sec < len(timeline):
             for s in range(last_sec, len(timeline)):
                 timeline[s] = round(last_score, 1)
-                
+
         cap.release()
     except Exception:
         pass

@@ -42,9 +42,17 @@ from core.media_processor import (
 CLIPS_DIR = Path(__file__).resolve().parent / "videos" / "clips"
 
 def _burn_subtitles_on_clip(out_path: str, words_data: list, seg_start: float, seg_end: float, platform_name: str, full_segments: list = None):
-    """字幕烧录辅助：仅在 SUBTITLE_MODE != off 且有 Whisper segment 时触发"""
+    """字幕烧录辅助：config.json → .env 覆盖 → 自动判断"""
     import os as _os
-    subtitle_mode = _os.getenv("SUBTITLE_MODE", "off").lower()
+    subtitle_mode = _os.getenv("SUBTITLE_MODE", "").lower()
+    if not subtitle_mode:
+        try:
+            import json
+            cfg_path = Path(__file__).resolve().parent / "config.json"
+            cfg = json.loads(cfg_path.read_text())
+            subtitle_mode = cfg.get("subtitle_profiles", {}).get(platform_name, {}).get("mode", "off")
+        except Exception:
+            subtitle_mode = "off"
     if subtitle_mode == "off" or not full_segments:
         return
     try:
@@ -56,7 +64,28 @@ def _burn_subtitles_on_clip(out_path: str, words_data: list, seg_start: float, s
         print(f"  ⚠️ [字幕] 烧录失败（非致命，已跳过）: {e}")
 
 
-def cut_segment(platform_name: str, video_path: str, start: float, end: float, out_path: str, words_data: list = None, mutes: list = None, is_hook: bool = False, full_segments: list = None, v_duration: float = 0.0):
+def get_video_bitrate(video_path: str) -> str:
+    """获取原视频的码率，并限制最高 10M，最低 1.5M"""
+    import subprocess
+    import json
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", str(video_path)],
+            capture_output=True, text=True
+        )
+        info = json.loads(r.stdout)
+        bps = int(info["format"]["bit_rate"])
+        mbps = bps / 1000000.0
+        if mbps > 10.0:
+            return "10M"
+        elif mbps < 1.0:
+            return "1.5M"
+        else:
+            return f"{mbps:.1f}M"
+    except Exception:
+        return "5M"
+
+def cut_segment(platform_name: str, video_path: str, start: float, end: float, out_path: str, words_data: list = None, mutes: list = None, is_hook: bool = False, full_segments: list = None, v_duration: float = 0.0, bitrate: str = "5M"):
     """
     自适应物理切割、词级时间戳吸附与防封重度音频混淆压制引擎
     """
@@ -71,6 +100,31 @@ def cut_segment(platform_name: str, video_path: str, start: float, end: float, o
     safe_end = min(v_duration, safe_end)
     actual_duration = max(safe_end - safe_start, 0.1)
     output_duration = actual_duration / float(cfg['speed_rate']) if ENABLE_ANTI_BAN else actual_duration
+
+    # ── 【一Pass烧录字幕准备】 ──
+    ass_path = None
+    import os as _os
+    subtitle_mode = _os.getenv("SUBTITLE_MODE", "").lower()
+    if not subtitle_mode:
+        try:
+            import json
+            cfg_path = Path(__file__).resolve().parent / "config.json"
+            cfg_json = json.loads(cfg_path.read_text())
+            subtitle_mode = cfg_json.get("subtitle_profiles", {}).get(platform_name, {}).get("mode", "off")
+        except Exception:
+            subtitle_mode = "off"
+
+    if subtitle_mode != "off" and full_segments:
+        try:
+            from rendering.subtitle_renderer import generate_ass
+            ass_content = generate_ass(words_data, full_segments, safe_start, safe_end, mode=subtitle_mode, platform_name=platform_name)
+            if ass_content:
+                import tempfile
+                with tempfile.NamedTemporaryFile(mode="w", suffix=".ass", delete=False, encoding="utf-8") as f:
+                    f.write(ass_content)
+                    ass_path = f.name
+        except Exception as e:
+            print(f"  ⚠️ [字幕] 生成临时 ASS 失败: {e}")
     
     # ── 【核心防偏】严格控制物理输出时长
     # 【Bugfix】: 输入端限制读取原始帧时长 actual_duration 必须放在 -i 之前！
@@ -145,19 +199,23 @@ def cut_segment(platform_name: str, video_path: str, start: float, end: float, o
     all_mute_parts = [expr for expr in (silence_expr, beep_expr) if expr]
     all_mute_cond = "+".join(all_mute_parts) if all_mute_parts else ""
 
-    fade_filter = f",afade=t=in:ss=0:d=0.08,afade=t=out:st={output_duration-0.08:.3f}:d=0.08" if is_hook else ""
-
     if beep_intervals:
         cmd.extend(["-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=48000"])
-        
-        atempo_filter = f",atempo={cfg['speed_rate']}" if ENABLE_ANTI_BAN else ""
+
+        post_filters = []
+        if ENABLE_ANTI_BAN:
+            post_filters.append(f"atempo={cfg['speed_rate']}")
+        if is_hook:
+            post_filters.append(f"afade=t=in:ss=0:d=0.08,afade=t=out:st={output_duration-0.08:.3f}:d=0.08")
+        post_filter_chain = ",".join(post_filters)
+
         if ENABLE_ANTI_BAN and is_hook:
             filter_complex = (
                 f"[0:a]volume=0:enable='{all_mute_cond}'[main_a_raw];"
                 f"[main_a_raw]aresample=48000,asetrate=48000*1.01,atempo=1/1.01,lowpass=f=8000[main_a];"
                 f"[1:a]volume=0:enable='not({beep_expr})'[beep_a];"
                 f"[main_a][beep_a]amix=inputs=2:duration=first[out_mix];"
-                f"[out_mix]{atempo_filter}{fade_filter}[outa]"
+                f"[out_mix]{post_filter_chain}[outa]"
             )
         else:
             filter_complex = (
@@ -165,13 +223,10 @@ def cut_segment(platform_name: str, video_path: str, start: float, end: float, o
                 f"[1:a]volume=0:enable='not({beep_expr})'[beep_a];"
                 f"[main_a][beep_a]amix=inputs=2:duration=first[out_mix]"
             )
-            if ENABLE_ANTI_BAN:
-                filter_complex += f";[out_mix]{atempo_filter}{fade_filter}[outa]"
+            if post_filter_chain:
+                filter_complex += f";[out_mix]{post_filter_chain}[outa]"
             else:
-                if is_hook:
-                    filter_complex += f";[out_mix]afade=t=in:ss=0:d=0.08,afade=t=out:st={output_duration-0.08:.3f}:d=0.08[outa]"
-                else:
-                    filter_complex = filter_complex.replace("[out_mix]", "[outa]")
+                filter_complex = filter_complex.replace("[out_mix]", "[outa]")
                 
         cmd.extend(["-filter_complex", filter_complex, "-map", "0:v", "-map", "[outa]"])
         if vf_str: cmd.extend(["-vf", vf_str])
@@ -194,12 +249,19 @@ def cut_segment(platform_name: str, video_path: str, start: float, end: float, o
             
         af_str = ",".join(af_parts) if af_parts else ""
         
-        if vf_str: cmd.extend(["-vf", vf_str])
-        if af_str: cmd.extend(["-af", af_str])
+    if ass_path:
+        from rendering.subtitle_renderer import FONTS_DIR
+        safe_ass_path = ass_path.replace("\\", "/")
+        safe_fonts_dir = str(FONTS_DIR).replace("\\", "/")
+        vf_filters.append(f"ass={safe_ass_path}:fontsdir={safe_fonts_dir}")
+
+    vf_str = ",".join(vf_filters) if vf_filters else ""
+    if vf_str: cmd.extend(["-vf", vf_str])
+    if af_str: cmd.extend(["-af", af_str])
         
     cmd.extend([
         "-t", f"{output_duration:.3f}",
-        "-c:v", V_ENCODER, "-b:v", V_BITRATE, "-profile:v", "high",
+        "-c:v", V_ENCODER, "-b:v", bitrate, "-profile:v", "high",
         "-c:a", "aac", "-b:a", "192k"
     ])
     if V_ENCODER == "libx264":
@@ -208,8 +270,6 @@ def cut_segment(platform_name: str, video_path: str, start: float, end: float, o
     cmd.append(out_path)
     try:
         subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True)
-        # ── 字幕烧录（主编码器成功路径） ──
-        _burn_subtitles_on_clip(out_path, words_data, safe_start, safe_end, platform_name, full_segments)
     except subprocess.CalledProcessError as e:
         if V_ENCODER == "h264_videotoolbox":
             print(f"  ⚠️ [自动降级] VideoToolbox 硬件编码会话失败（可能遭遇并发冲突），正在尝试降级为 CPU libx264 软件编码重新剪辑...")
@@ -217,16 +277,15 @@ def cut_segment(platform_name: str, video_path: str, start: float, end: float, o
             for arg in cmd:
                 if arg == "h264_videotoolbox":
                     fallback_cmd.append("libx264")
-                elif arg == "10M":
-                    fallback_cmd.append("5M")
+                elif arg == bitrate:
+                    fallback_bitrate = "5M" if bitrate.endswith("M") and float(bitrate[:-1]) > 5.0 else bitrate
+                    fallback_cmd.append(fallback_bitrate)
                 else:
                     fallback_cmd.append(arg)
             fallback_cmd.extend(["-preset", "fast", "-crf", "23"])
             try:
                 subprocess.run(fallback_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True)
                 print(f"  ✅ [降级成功] 成功使用 libx264 软件编码完成剪辑！")
-                # ── 字幕烧录（降级成功路径） ──
-                _burn_subtitles_on_clip(out_path, words_data, safe_start, safe_end, platform_name, full_segments)
                 return
             except Exception as fe:
                 print(f"  ❌ [降级失败] 软件编码亦失败: {fe}")
@@ -235,8 +294,14 @@ def cut_segment(platform_name: str, video_path: str, start: float, end: float, o
         print(f"命令: {' '.join(cmd)}")
         print(f"错误输出: {e.stderr.decode('utf-8', errors='ignore')}")
         raise e
+    finally:
+        if ass_path and os.path.exists(ass_path):
+            try:
+                os.unlink(ass_path)
+            except Exception:
+                pass
 
-def concat_clips(platform_name: str, clip_paths: list[str], out_path: str):
+def concat_clips(platform_name: str, clip_paths: list[str], out_path: str, bitrate: str = "5M"):
     """
     零接缝拼接核心，使用 filter_complex 物理重编码合并，防卡顿与接缝黑屏
     """
@@ -261,7 +326,7 @@ def concat_clips(platform_name: str, clip_paths: list[str], out_path: str):
     
     cmd.extend([
         "-filter_complex", filter_complex, "-map", "[outv]", "-map", "[outa]",
-        "-c:v", V_ENCODER, "-b:v", V_BITRATE, "-profile:v", "high",
+        "-c:v", V_ENCODER, "-b:v", bitrate, "-profile:v", "high",
         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"
     ])
     if V_ENCODER == "libx264": cmd.extend(["-preset", "fast"])
@@ -276,8 +341,9 @@ def concat_clips(platform_name: str, clip_paths: list[str], out_path: str):
             for arg in cmd:
                 if arg == "h264_videotoolbox":
                     fallback_cmd.append("libx264")
-                elif arg == "10M":
-                    fallback_cmd.append("5M")
+                elif arg == bitrate:
+                    fallback_bitrate = "5M" if bitrate.endswith("M") and float(bitrate[:-1]) > 5.0 else bitrate
+                    fallback_cmd.append(fallback_bitrate)
                 else:
                     fallback_cmd.append(arg)
             fallback_cmd.extend(["-preset", "fast"])
@@ -293,7 +359,7 @@ def concat_clips(platform_name: str, clip_paths: list[str], out_path: str):
         print(f"错误输出: {e.stderr.decode('utf-8', errors='ignore')}")
         raise e
 
-def process_single_segment(seg: dict, platform_name: str, video_path: str, words_data: list, full_segments: list, platform_dir: Path, v_duration: float = 0.0, transition_files: list = None):
+def process_single_segment(seg: dict, platform_name: str, video_path: str, words_data: list, full_segments: list, platform_dir: Path, v_duration: float = 0.0, transition_files: list = None, bitrate: str = "5M"):
     clip_num = seg["clip_num"]
     title = seg["title"]
     start = seg["start"]
@@ -335,23 +401,23 @@ def process_single_segment(seg: dict, platform_name: str, video_path: str, words
         # 2. 检查 Hook 是否就在片头
         hook_is_at_start = abs(aligned_hook_start - aligned_start) < 4.0
         seg_tmp = platform_dir / f"_seg_{clip_num:02d}_tmp.mp4"
-        
-        # 3. 物理切出主片段 (画幅与自适应 + 消音)
-        cut_segment(platform_name, video_path, start, end, str(seg_tmp), words_data=words_data, mutes=mutes, is_hook=False, full_segments=full_segments, v_duration=v_duration)
-        
+
         if hook_is_at_start:
-            # 如果高潮就在片头，直接作为最终视频
+            # Hook 在片头 → 只切一次正片，直接输出
+            cut_segment(platform_name, video_path, start, end, str(seg_tmp), words_data=words_data, mutes=mutes, is_hook=False, full_segments=full_segments, v_duration=v_duration, bitrate=bitrate)
             if final_path.exists(): final_path.unlink()
             seg_tmp.rename(final_path)
             print(f"  ✅ [{clip_num:02d}] [高潮已在开头] 吸附对齐成功，直接输出正片！")
         else:
-            # 否则，切出 Hook 高光区间并施加防封重度音频混淆
+            # Hook 不在片头 → 正片 + Hook 并行切割，减少一倍 ffmpeg 等待时间
             hook_tmp = platform_dir / f"_hook_{clip_num:02d}_tmp.mp4"
-            # Hook 的消音扫描同样绑定对应的 Hook 真实物理对齐边界
             hook_mutes = [m for m in mutes if aligned_hook_start <= m["start"] <= aligned_hook_end]
-            
-            # 物理切出 Hook 片头
-            cut_segment(platform_name, video_path, hook_start, hook_end, str(hook_tmp), words_data=words_data, mutes=hook_mutes, is_hook=True, full_segments=full_segments, v_duration=v_duration)
+
+            with ThreadPoolExecutor(max_workers=2) as _cut_executor:
+                _f_main = _cut_executor.submit(cut_segment, platform_name, video_path, start, end, str(seg_tmp), words_data, mutes, False, full_segments, v_duration, bitrate)
+                _f_hook = _cut_executor.submit(cut_segment, platform_name, video_path, hook_start, hook_end, str(hook_tmp), words_data, hook_mutes, True, full_segments, v_duration, bitrate)
+                _f_main.result()
+                _f_hook.result()
             
             # 物理重编码拼接黄金 Hook 片头 + 主片段
             if final_path.exists(): final_path.unlink()
@@ -364,7 +430,7 @@ def process_single_segment(seg: dict, platform_name: str, video_path: str, words
                 print(f"  ✨ [{clip_num:02d}] 注入过场动效: {transition_path.name} (轮播 {(clip_num - 1) % len(transition_files) + 1}/{len(transition_files)})")
             clip_concat_list.append(str(seg_tmp))
             
-            concat_clips(platform_name, clip_concat_list, str(final_path))
+            concat_clips(platform_name, clip_concat_list, str(final_path), bitrate=bitrate)
             
             # 清理物理临时中转片
             hook_tmp.unlink(missing_ok=True)
@@ -473,6 +539,8 @@ def main():
             platform_dir = info_file.parent
             print(f"\n👉 [{idx}/{len(info_files)}] 正在为平台 [{platform_name.upper()}] 渲染高清 Hook 切片矩阵...")
             v_duration = video_duration(video_path)
+            bitrate = get_video_bitrate(video_path)
+            print(f"  🎬 自适应限制最高码率: {bitrate} (基于原视频码率)")
             
             # ── 🚀 多线程并发压制核心（带实时进度条监控） ──
             max_workers = min(4, os.cpu_count() or 4)
@@ -482,7 +550,7 @@ def main():
             print(f"  ↳ 启动 ThreadPoolExecutor 并发调度，线程数: {max_workers}，待压制切片数: {total_clips}")
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 futures = {
-                    executor.submit(process_single_segment, seg, platform_name, video_path, words_data, full_segments, platform_dir, v_duration, transition_files): seg
+                    executor.submit(process_single_segment, seg, platform_name, video_path, words_data, full_segments, platform_dir, v_duration, transition_files, bitrate): seg
                     for seg in segments
                 }
                 

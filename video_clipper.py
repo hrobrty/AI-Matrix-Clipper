@@ -789,7 +789,7 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
                     "platform_name": platform_name,
                     "words_data": words_data,
                     "segments": metadata_segments,
-                    "full_segments": segments
+                    "full_segments": analysis.get("cleaned_segments", segments)
                 }, f, ensure_ascii=False, indent=2)
 
             with open(platform_out_dir / "titles.txt", "w", encoding="utf-8") as f:
