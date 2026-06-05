@@ -266,20 +266,54 @@ def transcribe(audio_path: str, model_name: str = "small", device: str = "cpu", 
     speed_str = ", ".join(top_speed_windows)
 
     # ── 繁→简转换（zhconv，纯本地零 API 成本）──
+    simplify_chinese = True
     try:
-        from zhconv import convert
-        for r in result:
-            r["text"] = convert(r["text"], "zh-cn")
-        for w in words_data:
-            w["word"] = convert(w["word"], "zh-cn")
+        cfg_path = Path(__file__).resolve().parent.parent / "config.json"
+        if cfg_path.exists():
+            import json
+            cfg_json = json.loads(cfg_path.read_text(encoding="utf-8"))
+            simplify_chinese = cfg_json.get("simplify_chinese", True)
+    except Exception:
+        pass
+
+    if not simplify_chinese:
         if log_callback:
-            log_callback("   📝 [繁简转换] 已统一转为简体中文", "info")
-    except ImportError:
-        if log_callback:
-            log_callback("   ⚠️ zhconv 未安装，跳过繁简转换 (pip install zhconv)", "warn")
-    except Exception as e:
-        if log_callback:
-            log_callback(f"   ⚠️ 繁简转换异常: {e}", "warn")
+            log_callback("   📝 [繁简转换] 开关关闭，保留原始中文（繁体）输出", "info")
+    else:
+        try:
+            from zhconv import convert
+            for r in result:
+                r["text"] = convert(r["text"], "zh-cn")
+            for w in words_data:
+                w["word"] = convert(w["word"], "zh-cn")
+            if log_callback:
+                log_callback("   📝 [繁简转换] 已统一转为简体中文", "info")
+        except ImportError:
+            if log_callback:
+                log_callback("   ⚠️ zhconv 未安装，正在尝试自动安装以执行繁简转换...", "warn")
+            try:
+                import subprocess
+                import sys
+                # Gemini 修复：自动为本地环境安装 zhconv 依赖，打通繁简自愈逻辑
+                subprocess.run(
+                    [sys.executable, "-m", "pip", "install", "zhconv==1.4.3"],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL
+                )
+                from zhconv import convert
+                for r in result:
+                    r["text"] = convert(r["text"], "zh-cn")
+                for w in words_data:
+                    w["word"] = convert(w["word"], "zh-cn")
+                if log_callback:
+                    log_callback("   📝 [自愈成功] zhconv 自动安装并成功转换为简体中文", "info")
+            except Exception as e_install:
+                if log_callback:
+                    log_callback(f"   ⚠️ zhconv 自动安装及转换失败: {e_install}，跳过繁简转换", "warn")
+        except Exception as e:
+            if log_callback:
+                log_callback(f"   ⚠️ 繁简转换异常: {e}", "warn")
 
     return result, pause_str, speed_str, words_data
 
@@ -573,17 +607,20 @@ def cut_segment(
     cmd.append(out_path)
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
 
-def extract_visual_dynamism_timeline(video_path: str, duration: float) -> list:
+def extract_visual_dynamism_timeline(video_path: str, duration: float, target_segments: list = None) -> list:
     """
-    自适应多模态视觉雷达算法：
-    1. 针对超过 10 分钟的长视频（如播客、访谈、网课等静态画面流派），自动启用极速直通车，返回默认活跃值，瞬间秒杀磁盘 I/O 延迟！
-    2. 针对短视频，限制最大采样次数为 40 帧，下采样至 160x90 灰度图进行差分，确保 5 秒内绝对完成！
+    自适应靶向多模态视觉雷达算法：
+    1. 接收 target_segments 区间列表，实现靶向帧差分分析，极大节约计算算力。
+    2. 针对超过 10 分钟的长视频（如播客、访谈、网课等静态画面流派），自动启用极速直通车，返回默认活跃值，瞬间秒杀磁盘 I/O 延迟！
     """
     timeline = [5.0] * int(duration + 5)
     
-    # ── 【极速直通车】长视频访谈类一秒穿透 ──
-    if duration > 600:
-        print(f"  📷 [多模态视觉雷达] 检测到超长视频 ({duration/60:.1f}分钟)，判定为静态访谈/网课，自动启用极速直通车算法，100% 避开解码挂起！")
+    # ── 【极速直通车】Mac系统与长视频访谈类一秒穿透 ──
+    import platform
+    if platform.system() == "Darwin" or duration > 600:
+        reason = "macOS 系统 (OpenCV-FFMPEG 频繁空降易死锁)" if platform.system() == "Darwin" else f"超长视频 ({duration/60:.1f}分钟)"
+        print(f"  📷 [多模态视觉雷达] 检测到 {reason}，自动启用极速直通车算法，100% 避开解码挂起与死锁！")
+        # Gemini 优化：Mac下直接直通，免除解码死锁与性能损耗
         return timeline
 
     try:
@@ -600,9 +637,17 @@ def extract_visual_dynamism_timeline(video_path: str, duration: float) -> list:
             return timeline
             
     try:
-        cap = cv2.VideoCapture(video_path)
+        import platform
+        if platform.system() == "Darwin":
+            cap = cv2.VideoCapture(video_path, cv2.CAP_FFMPEG)
+        else:
+            cap = cv2.VideoCapture(video_path)
+            
         if not cap.isOpened():
-            return timeline
+            # 回退尝试
+            cap = cv2.VideoCapture(video_path)
+            if not cap.isOpened():
+                return timeline
             
         fps = cap.get(cv2.CAP_PROP_FPS)
         if fps <= 0:
@@ -613,48 +658,72 @@ def extract_visual_dynamism_timeline(video_path: str, duration: float) -> list:
             cap.release()
             return timeline
             
-        # 短视频限制最大采样 40 帧，确保极速运行
-        max_samples = 40
-        step = max(1, total_frames // max_samples)
-        
-        ret, prev_frame = cap.read()
-        if not ret:
-            cap.release()
-            return timeline
-            
-        # 极速下采样：缩放至 160x90，图像处理计算量减少 150 倍以上！
-        prev_small = cv2.resize(prev_frame, (160, 90))
-        prev_gray = cv2.cvtColor(prev_small, cv2.COLOR_BGR2GRAY)
-
-        frame_idx = step
         last_sec = 0
         last_score = 5.0
-
-        while frame_idx < total_frames:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
-            ret, frame = cap.read()
-            if not ret:
-                break
-
-            small = cv2.resize(frame, (160, 90))
-            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-            diff = cv2.absdiff(gray, prev_gray)
-            mean_diff = float(diff.mean())
-
-            # 归一化评分 (0-10)
-            score = min(10.0, (mean_diff / 15.0) * 10.0)
-            sec = int(frame_idx / fps)
-
-            # 填充时间线段
-            if sec < len(timeline):
-                for s in range(last_sec, sec + 1):
-                    if s < len(timeline):
-                        timeline[s] = round(score, 1)
-
-            last_sec = sec
-            last_score = score
-            prev_gray = gray
-            frame_idx += step
+        
+        # 每秒只采 2 帧
+        step = max(1, int(fps / 2))
+        
+        # 靶向精准打击：仅对目标区间利用 1 次 cap.set() 定点空降，然后局部顺读，彻底避免 Mac 底层死锁！
+        if target_segments:
+            for (start_sec, end_sec) in target_segments:
+                start_frame = int(start_sec * fps)
+                end_frame = int(end_sec * fps)
+                
+                if start_frame >= total_frames:
+                    continue
+                    
+                # 【灵魂优化】：每个金句只跳跃 1 次！绝对不死锁！
+                cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+                ret, prev_frame = cap.read()
+                if not ret:
+                    continue
+                    
+                prev_small = cv2.resize(prev_frame, (160, 90))
+                prev_gray = cv2.cvtColor(prev_small, cv2.COLOR_BGR2GRAY)
+                last_sec = start_sec
+                curr_frame = start_frame + 1
+                
+                # Gemini 优化：引入相对计数与 cap.grab()，仅在采样点进行 cap.read() 解码，大幅提升长 GOP 顺读性能并修复绝对对齐漏检
+                local_count = 0
+                # 局部极速顺读
+                while curr_frame <= end_frame and curr_frame < total_frames:
+                    local_count += 1
+                    if local_count % step != 0:
+                        # Gemini 优化：只抓取不解码，极速推进指针
+                        if not cap.grab():
+                            break
+                        curr_frame += 1
+                        continue
+                        
+                    ret, frame = cap.read()
+                    if not ret:
+                        break
+                        
+                    small = cv2.resize(frame, (160, 90))
+                    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+                    diff = cv2.absdiff(gray, prev_gray)
+                    score = min(10.0, (float(diff.mean()) / 15.0) * 10.0)
+                    last_score = score
+                    
+                    sec = int(curr_frame / fps)
+                    if sec < len(timeline):
+                        for s in range(last_sec, sec + 1):
+                            if s < len(timeline):
+                                timeline[s] = round(score, 1)
+                                
+                    last_sec = sec
+                    prev_gray = gray
+                    curr_frame += 1
+                    
+                # Gemini 优化：补全当前片段的尾部，继承最后一个采样帧的分数
+                if last_sec < end_sec:
+                    for s in range(last_sec, end_sec + 1):
+                        if s < len(timeline):
+                            timeline[s] = round(last_score, 1)
+        else:
+            # 如果没传靶向片段，退化为默认 5.0，不做计算
+            pass
 
         # 补全尾部
         if last_sec < len(timeline):

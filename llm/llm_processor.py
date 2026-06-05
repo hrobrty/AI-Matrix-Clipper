@@ -877,8 +877,8 @@ def pre_stage_clean_transcript(segments: list[dict], log_callback=None) -> list[
     if not segments or len(segments) == 0:
         return segments
 
-    # 已由其他平台预处理过（Pre-Stage 结果视频级复用）
-    if segments[0].get("emotion") and segments[0].get("en"):
+    # 已由 process_global_transcript 预处理过（检测 emotion 字段即可）
+    if "emotion" in segments[0]:
         if log_callback:
             log_callback("⏭️ [Pre-Stage] 检测到已有预处理结果（视频级缓存命中），跳过重复调用", "info")
         return segments
@@ -907,17 +907,16 @@ def pre_stage_clean_transcript(segments: list[dict], log_callback=None) -> list[
     if log_callback:
         batches = (total + BATCH_SIZE - 1) // BATCH_SIZE
         log_callback(
-            f"🧹 [Pre-Stage] 转录预处理启动：{total} 条字幕 → 纠错+情绪+翻译 "
+            f"🧹 [Pre-Stage] 转录预处理启动：{total} 条字幕 → 纠错+情绪 "
             f"（分 {batches} 批，每批 ≤{BATCH_SIZE} 条，{pp.upper()}）", "info")
 
     system_prompt = (
-        "你是专业的中文字幕校对员兼翻译。对每条字幕行执行以下三项任务：\n"
-        "1. 修正 Whisper 转录中的同音错别字（如「在见」→「再见」、「鸡同鸭讲」保留原样），保留说话人口语风格和语气词\n"
-        "2. 判断情绪（只能是以下之一：neutral, anger, sad, happy, fear, scorn）\n"
-        "3. 翻译为自然简洁的英文字幕（保持口语感，单行不超过 60 字符）\n\n"
+        "你是专业的中文字幕校对员。对每条字幕行执行以下任务：\n"
+        "1. 修正 Whisper 转录中的同音错别字（如「在见」→「再见」），保留说话人口语风格和语气词\n"
+        "2. 判断情绪（只能是以下之一：neutral, anger, sad, happy, fear, scorn）\n\n"
         "返回一个 JSON 对象，格式如下：\n"
         '{"cleaned_segments": [\n'
-        '  {"start": 0.0, "end": 2.5, "text": "修正后的中文", "emotion": "neutral", "en": "English translation"},\n'
+        '  {"start": 0.0, "end": 2.5, "text": "修正后的中文", "emotion": "neutral"},\n'
         '  ...\n'
         ']}\n'
         "数组长度必须与输入行数完全一致，顺序保持一致。只返回 JSON，不要任何其他文字。"
@@ -965,7 +964,6 @@ def pre_stage_clean_transcript(segments: list[dict], log_callback=None) -> list[
             emotion = c.get("emotion", "neutral").strip().lower()
             if emotion in ("neutral", "anger", "sad", "happy", "fear", "scorn"):
                 seg["emotion"] = emotion
-            seg["en"] = c.get("en", seg.get("text", "")).strip()
 
         if log_callback:
             log_callback(
@@ -1321,7 +1319,7 @@ def orchestrate_analysis_cooperative(
     actual_slogan_constraint = slogan_constraint if slogan_constraint else "封面标语必须极其锋利，直接点名受众角色，字数符合规则限制。"
     stage3_system = (
         system_prompt_template + "\n\n"
-        "【当前任务阶段】：Stage 3 - 合规终审与防封润色。\n"
+        "【当前任务阶段】：Stage 3 - 合规终审 + 英文字幕翻译 + 防封润色。\n"
         "请严格根据你已加载的 System Prompt 终审规范、以及如下的外部风格铁律与字数限制执行任务：\n"
         f"1. 标题与摘要润色铁律：【{actual_style_guide}】\n"
         f"2. 封面标语终极合规与物理重构硬约束：【{actual_slogan_constraint}】\n"
@@ -1329,7 +1327,12 @@ def orchestrate_analysis_cooperative(
         f"   - 🎯【独立语义闭环】：所选标语必须具备独立的、路人能一眼看懂的完整逻辑与反差张力，绝对禁止是语义残缺、前言不搭后语的孤立半句话废话！\n"
         f"   - 🔗【强制拼接撑满字数】：如果输入的 cover_slogan 字数少于 12 个汉字或语义残缺，你必须强行在上下文转录文本中无损寻找相邻原话进行对称拼接（用逗号连接），确保其整体字数（含标点）必须严格卡在 12 到 {slogan_max} 个汉字之间！\n"
         f"   - 🚫【严禁敷衍裁剪】：绝对禁止通过简单粗暴截断或删字的方式将句子弄得语义不通、残缺不全！\n"
-        f"3. 🌟【性价比黄金收割评论与弹幕生成】：\n"
+        f"3. 🌐【英文字幕翻译 NEW】:\n"
+        f"   - 每个切片附带 'clip_transcript' 字段，是该切片时间窗内按 SRT 格式编号的中文字幕条目列表\n"
+        f"   - 你必须逐条翻译每个 [编号] 条目为自然地道的美式英语口语字幕\n"
+        f"   - 输出为 'subtitle_en' 字符串，用 \\N 分隔各条翻译，翻译条数必须与输入条目数完全一致\n"
+        f"   - 每条翻译要简洁有力（对应单条字幕的短暂显示时长），不要逐字硬译，让英语观众感受到同样的情绪冲击力\n"
+        f"4. 🌟【性价比黄金收割评论与弹幕生成】：\n"
         f"   - 你必须为每一集定制一条【置顶神评（slogan_comment）】和一条【黄金神弹幕（slogan_danmaku）】！\n"
         f"   - slogan_comment（置顶神评）要求：极其锋利、高网感、富含情绪张力、直接触碰痛点，能够极强地引发评论区观众站队、争论和疯狂盖楼（如诱导男女立场、打工与资方立场等辩论），字数控制在 30 到 80 字之间！\n"
         f"   - slogan_danmaku（黄金神弹幕）要求：极高共鸣、高爽点，极度诱导观众进行长按点赞、投币或打出满屏三连，字数控制在 10 到 20 字之间，简短有力！\n"
@@ -1340,6 +1343,14 @@ def orchestrate_analysis_cooperative(
         if "original_context" in m:
             m["original_context"] = re.sub(
                 r"\s*【[^】]+】", "", m["original_context"])
+        # 提取切片时间窗内的 SRT 条目，按编号列表供 Stage 3 逐条翻译
+        c_start = m.get("start", 0)
+        c_end = m.get("end", 0)
+        clip_srt_entries = [s for s in segments
+                            if s["end"] > c_start and s["start"] < c_end]
+        srt_lines = [f"[{i+1}] {s['text']}" for i, s in enumerate(clip_srt_entries)]
+        m["clip_transcript"] = "\n".join(srt_lines) if srt_lines else " ".join(
+            s["text"] for s in segments if s["end"] > c_start and s["start"] < c_end)
 
     user_final_prompt = (
         f"目标平台: {platform_name.upper()}\n"
@@ -1348,7 +1359,7 @@ def orchestrate_analysis_cooperative(
         f"【原始 Prompt 风格提示】：标题风格偏好 = {title_style_hint}，封面标语风格偏好 = {cover_style_hint}。\n"
         f"{original_prompt_hint}\n"
         f"--- 待终审的段落列表 ---\n{json.dumps(stage3_clean_merged, ensure_ascii=False, indent=2)}\n\n"
-        "请对其进行安全过滤，严格按照以下 JSON Schema 输出（仅返回 JSON，不含 Markdown）。\n"
+        "请对其进行安全过滤和英文翻译，严格按照以下 JSON Schema 输出（仅返回 JSON，不含 Markdown）。\n"
         "【极其重要】：你必须对输入的每一个段落逐一进行合规过滤与安全标题润色，绝对不能遗漏任何一个或中途截断！如果输入有 N 个段落，输出的 segments 数组中就必须全量包含 N 个对应的元素，严格保持 index 一致！\n"
         "{\n"
         "  \"segments\": [\n"
@@ -1360,6 +1371,7 @@ def orchestrate_analysis_cooperative(
         "      \"strategy_type\": \"Type_A 或 Type_B 或 Type_C\",\n"
         "      \"tags\": [\"最核心分类标签\", \"次高相关度标签\", \"一般相关度标签\"],\n"
         "      \"banned_words\": [\"违规词1\", \"违规词2\"],\n"
+        "      \"subtitle_en\": \"逐条翻译的中文字幕条目，条数必须等于输入条目数，用 \\\\N 分隔\",\n"
         "      \"slogan_comment\": \"为本集量身定制的、能极其诱发评论区疯狂辩论置顶高热度神级评论\",\n"
         "      \"slogan_danmaku\": \"为本集量身定制的、高共鸣长按点赞神弹幕引导词\"\n"
         "    }\n"
@@ -1392,6 +1404,7 @@ def orchestrate_analysis_cooperative(
             m["strategy_type"] = s3_segs[idx].get("strategy_type", "Type_A")
             m["tags"] = s3_segs[idx].get("tags", [])
             m["banned_words"] = s3_segs[idx].get("banned_words", [])
+            m["subtitle_en"] = s3_segs[idx].get("subtitle_en", "")
             m["slogan_comment"] = s3_segs[idx].get("slogan_comment", "")
             m["slogan_danmaku"] = s3_segs[idx].get("slogan_danmaku", "")
             final_segments.append(m)
@@ -1590,3 +1603,116 @@ def audit_visual_quality(image_path: str, audit_type: str = "cover") -> dict:
             "reason": f"视觉质检异常自愈放行: {e}",
             "suggestions": ""
         }
+
+def process_global_transcript(segments: list, log_callback=None) -> list:
+    """
+    对全文 segments 进行前置的错别字纠正、情绪与金句(highlight)打标。
+    英文翻译已移至 Stage 3 按切片级语义整段处理。
+    按批次发送给大模型，避免丢失上下文和 token 超限。
+    处理完的数据将直接写入 whisper_cache.json。
+    """
+    if not segments:
+        return segments
+
+    # 分块处理：每块 20 句，缩小 batch 提高纠错精度
+    CHUNK_SIZE = 20
+    total_chunks = (len(segments) + CHUNK_SIZE - 1) // CHUNK_SIZE
+
+    # 加载已积累的错词映射做第一轮本地替换
+    typo_map = _load_typo_map()
+    if typo_map:
+        pre_applied = 0
+        for seg in segments:
+            text = seg.get("text", "")
+            for wrong, correct in typo_map.items():
+                if wrong in text:
+                    text = text.replace(wrong, correct)
+                    pre_applied += 1
+            seg["text"] = text
+        if log_callback and pre_applied > 0:
+            log_callback(f"  📚 [本地错词映射] 命中 {pre_applied} 处，已零成本预修正", "ok")
+
+    for chunk_idx in range(total_chunks):
+        start_idx = chunk_idx * CHUNK_SIZE
+        end_idx = min(start_idx + CHUNK_SIZE, len(segments))
+        chunk = segments[start_idx:end_idx]
+
+        if log_callback:
+            log_callback(f"  🧠 [字幕纠错] LLM 精校中... (批次 {chunk_idx + 1}/{total_chunks}, {len(chunk)}句)")
+
+        # 构造带有编号的上下文文本（附带前后各一句作为语境参考）
+        ctx_start = max(0, start_idx - 1)
+        ctx_end = min(len(segments), end_idx + 1)
+        context_lines = []
+        for i in range(ctx_start, ctx_end):
+            marker = ">>>" if start_idx <= i < end_idx else "   "
+            context_lines.append(f"{marker} [{i}] {segments[i]['text']}")
+        numbered_input = "\n".join(context_lines)
+
+        # Gemini 修复：加载 simplify_chinese 配置开关来控制大模型是输出简体还是保留繁体
+        simplify_chinese_toggled = True
+        try:
+            cfg_path = Path(__file__).resolve().parent.parent / "config.json"
+            if cfg_path.exists():
+                cfg_json = json.loads(cfg_path.read_text(encoding="utf-8"))
+                simplify_chinese_toggled = cfg_json.get("simplify_chinese", True)
+        except Exception:
+            pass
+
+        lang_rule = "4. **Language Rule**: All corrected subtitles MUST be written in Simplified Chinese (简体中文). Do NOT output Traditional Chinese (繁体字).\n\n" if simplify_chinese_toggled else ""
+
+        system_prompt = (
+            "You are a professional Chinese subtitle editor.\n"
+            "Your ONLY task is to correct homophone errors and typos in Whisper ASR transcripts, "
+            "then label each sentence with an emotion and highlight flag.\n\n"
+            "【Task Rules】\n"
+            "1. **Correction**: Lines marked with >>> are the target batch. Lines marked with '   ' are context only. "
+            "Correct homophone errors (e.g. 在见→再见, 鸡同鸭讲→keep as-is), fix missing/extra words. "
+            "Preserve the original colloquial speaking style and emotional tone. Do NOT censor or soften the language.\n"
+            "2. **Emotion Labeling**: Read context before and after each target line to understand emotional continuity. "
+            "Allowed labels: neutral, anger, sad, happy, fear, scorn. Use 'neutral' for normal statements.\n"
+            "3. **Highlight (Gold Sentence)**: Mark 'highlight': true if the sentence contains punchlines, "
+            "rhetorical questions, emotionally charged language, counter-intuitive ideas, social critiques, "
+            "or any quotable gold sentence. Be generous — better to mark than miss. "
+            "This is independent of emotion.\n\n"
+            f"{lang_rule}"
+            "【Output Format】\n"
+            "Return JSON. Only include the >>> marked lines. EACH item MUST match the line index exactly.\n"
+            "{\n  \"results\": [\n"
+            "    {\"index\": 3, \"text\": \"修正后的中文\", \"emotion\": \"anger\", \"highlight\": true},\n"
+            "    {\"index\": 4, \"text\": \"修正后的中文\", \"emotion\": \"neutral\", \"highlight\": false}\n"
+            "  ]\n}"
+        )
+
+        try:
+            result = call_llm_with_fallback(
+                slot_name="asr_typo_fix",
+                system_prompt=system_prompt,
+                user_prompt=numbered_input,
+                task_name=f"字幕纠错(批次{chunk_idx+1}/{total_chunks})",
+                max_tokens=4096
+            )
+
+            if isinstance(result, dict) and "results" in result:
+                res_map = {int(item["index"]): item for item in result["results"] if "index" in item}
+                for idx, seg in enumerate(chunk):
+                    global_idx = start_idx + idx
+                    if global_idx in res_map:
+                        item = res_map[global_idx]
+                        if item.get("text"):
+                            seg["text"] = str(item["text"]).strip()
+                        seg["emotion"] = str(item.get("emotion", "neutral")).strip()
+                        seg["highlight"] = bool(item.get("highlight", False))
+                    else:
+                        seg["emotion"] = seg.get("emotion", "neutral")
+                        seg["highlight"] = seg.get("highlight", False)
+            else:
+                raise ValueError("JSON格式缺失 results 列表")
+        except Exception as e:
+            if log_callback:
+                log_callback(f"  ⚠️ [字幕纠错] 批次 {chunk_idx + 1} 失败: {e}，保留原文", "warn")
+            for seg in chunk:
+                if "emotion" not in seg: seg["emotion"] = "neutral"
+                if "highlight" not in seg: seg["highlight"] = False
+
+    return segments

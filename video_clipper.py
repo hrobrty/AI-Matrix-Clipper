@@ -43,6 +43,66 @@ if global_proxy:
 HAS_PRO = False  # 开源版标记：不包含 Pro 模块
 
 # ─────────────────────────────────────────────
+# 【运行环境自检】
+# ─────────────────────────────────────────────
+REQUIRED_CONDA_ENV = "video_clipper"
+REQUIREMENTS_FILE = Path(__file__).resolve().parent / "requirements.txt"
+
+
+def check_environment():
+    """启动前校验 conda 环境和依赖版本"""
+    import importlib.metadata
+
+    all_ok = True
+
+    # 1. 检查 conda 环境
+    conda_env = os.environ.get("CONDA_DEFAULT_ENV", "")
+    if conda_env != REQUIRED_CONDA_ENV:
+        print(f"⚠️  [环境警告] 当前 conda 环境为 '{conda_env or '(无)'}'，推荐使用 '{REQUIRED_CONDA_ENV}'")
+        print(f"   激活命令: source /opt/anaconda3/etc/profile.d/conda.sh && conda activate {REQUIRED_CONDA_ENV}")
+        all_ok = False
+
+    # 2. 检查依赖版本
+    if REQUIREMENTS_FILE.exists():
+        missing = []
+        mismatch = []
+        with open(REQUIREMENTS_FILE, "r", encoding="utf-8") as rf:
+            for line in rf:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                pkg, _, ver = line.partition("==")
+                pkg_name = pkg.strip()
+                required_ver = ver.strip()
+                if not required_ver:
+                    continue
+                try:
+                    installed_ver = importlib.metadata.version(pkg_name)
+                    if installed_ver != required_ver:
+                        mismatch.append(f"{pkg_name}=={installed_ver} (需要 {required_ver})")
+                except importlib.metadata.PackageNotFoundError:
+                    missing.append(f"{pkg_name}=={required_ver}")
+
+        if missing:
+            print(f"❌ [依赖缺失] 以下包未安装:")
+            for m in missing:
+                print(f"   - {m}")
+            all_ok = False
+        if mismatch:
+            print(f"⚠️  [版本不匹配]:")
+            for m in mismatch:
+                print(f"   - {m}")
+            all_ok = False
+
+    if all_ok:
+        print(f"✅ [环境检测] conda={REQUIRED_CONDA_ENV}, 全部依赖版本一致")
+    else:
+        print()
+
+    return all_ok
+
+
+# ─────────────────────────────────────────────
 # 【全局配置文件自动加载】
 # ─────────────────────────────────────────────
 CONFIG_FILE = Path(__file__).resolve().parent / "config.json"
@@ -213,6 +273,31 @@ def build_llm_transcript(segments: list[dict], include_meta: bool = True) -> str
             meta_suffix = f" 【🔊声能:{seg['energy_lbl']} | ⚡语速:{seg['speed_lbl']}({seg['wps']}字/秒){vis_part} | 📈综合高能情绪指数:{seg['emotion_idx']}】"
         lines.append(
             f"[{seg['start']:.2f}-{seg['end']:.2f}] {seg['text']}{meta_suffix}")
+    return "\n".join(lines)
+
+
+def generate_srt(segments: list[dict]) -> str:
+    """从纠错后的 segments 生成纯字幕 SRT 文件（无标签，仅时间戳+文本）。
+    句级时间戳基于 Whisper 自然停顿，后续字幕断句、换行、翻译、烧录均以此为准。
+    """
+    lines = []
+    for i, seg in enumerate(segments):
+        start_s = seg["start"]
+        end_s = seg["end"]
+        text = seg.get("text", "").strip()
+        if not text:
+            continue
+
+        def _to_srt_time(t: float) -> str:
+            h = int(t // 3600)
+            m = int((t % 3600) // 60)
+            s = t % 60
+            return f"{h:02d}:{m:02d}:{s:06.3f}".replace(".", ",")
+
+        lines.append(str(i + 1))
+        lines.append(f"{_to_srt_time(start_s)} --> {_to_srt_time(end_s)}")
+        lines.append(text)
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -546,6 +631,16 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
             pause_str = cache_data["pause_str"]
             speed_str = cache_data["speed_str"]
             words_data = cache_data.get("words_data", [])
+            
+            # 兼容旧缓存：检测是否缺失情绪或高能打标
+            needs_processing = any("emotion" not in seg or "highlight" not in seg for seg in segments)
+            if needs_processing:
+                log("⚠️ 检测到旧版缓存缺失情绪/高能打标，触发全局大模型预处理升级...")
+                from llm.llm_processor import process_global_transcript
+                segments = process_global_transcript(segments, log_callback=log)
+                cache_data["segments"] = segments
+                with open(cache_path, "w", encoding="utf-8") as f:
+                    json.dump(cache_data, f, ensure_ascii=False)
         else:
             # ──────────────────────────────────────────────────
             # 基础重度计算层：双平台仅跑一次，彻底节约CPU
@@ -562,27 +657,42 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
                 log("转录无文字，跳过", "error")
                 return
 
+            # 全局大模型文本预处理（错别字精校、情绪与金句打标）
+            from llm.llm_processor import process_global_transcript
+            segments = process_global_transcript(segments, log_callback=log)
+
             with open(cache_path, "w", encoding="utf-8") as f:
                 json.dump({
                     "energy_str": energy_str, "segments": segments,
                     "pause_str": pause_str, "speed_str": speed_str, "words_data": words_data
                 }, f, ensure_ascii=False)
 
-        # 保存文本
+        # 保存可读转录文本
         with open(out_dir / "transcript.txt", "w", encoding="utf-8") as f:
             f.write(build_transcript_text(segments))
+        # 生成纯字幕 SRT（纠错后文本 + 句级时间戳，后续字幕烧录/翻译的数据源）
+        srt_content = generate_srt(segments)
+        with open(out_dir / "subtitles.srt", "w", encoding="utf-8") as f:
+            f.write(srt_content)
+        log(f"📝 [字幕SRT] 已生成 {len(segments)} 条字幕 → subtitles.srt", "ok")
 
         # ──────────────────────────────────────────────────
         # 跨平台公共计算层：提升到循环外避免重复开销
         # ──────────────────────────────────────────────────
-        # 🔮 自动检测视频画面活跃跃动度并附加至各段落中，辅助黄金 Hook 视觉卡位！
-        if video_path and segments:
+        # 🔮 自动靶向检测重点视频画面活跃跃动度，辅助黄金 Hook 视觉卡位！
+        if video_path and segments and "visual_score" not in segments[0]:
             try:
+                # 筛选高潜力片段进行靶向扫描：只看大模型认证过的“金句 (highlight: True)”！极大收缩火力！
+                target_segments = []
+                for seg in segments:
+                    if seg.get("highlight", False):
+                        target_segments.append((int(seg["start"]), int(seg["end"])))
+
                 from core.media_processor import extract_visual_dynamism_timeline
-                log(f"  📷 [多模态视觉雷达] 正在顺序扫描视频以计算画面活跃度特征...")
+                log(f"  📷 [多模态视觉雷达] 正在对 {len(target_segments)} 个金句潜力片段进行精准空降扫描...")
                 v_duration = segments[-1]["end"] if segments else 0
                 visual_timeline = extract_visual_dynamism_timeline(
-                    str(video_path), v_duration)
+                    str(video_path), v_duration, target_segments)
                 for seg in segments:
                     s_sec = int(seg["start"])
                     e_sec = int(seg["end"])
@@ -604,13 +714,25 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
                         new_emotion = (seg["energy_score"] * 0.4) + \
                             (wps_score * 0.2) + (seg["visual_score"] * 0.4)
                         seg["emotion_idx"] = round(new_emotion, 1)
+                        
+                # 将非常昂贵的视觉雷达与综合 emotion_idx 更新持久化到 cache，以后秒跳过！
+                try:
+                    with open(cache_path, "r", encoding="utf-8") as f:
+                        cache_data = json.load(f)
+                    cache_data["segments"] = segments
+                    with open(cache_path, "w", encoding="utf-8") as f:
+                        json.dump(cache_data, f, ensure_ascii=False)
+                except Exception as ce:
+                    log(f"  ⚠️ 缓存写入失败: {ce}", "warn")
+                        
             except Exception as _vis_err:
                 log(f"  ⚠️ 附加视觉动感度特征失败: {_vis_err}", "warn")
 
+        # 本地关键词分类（零 API 成本），替代原 LLM 风格分类
         transcript = build_llm_transcript(segments, include_meta=False)
-        from llm.llm_processor import classify_video_genre
-        genre = classify_video_genre(video_path.name, transcript)
-        log(f"🎬 [AI 风格诊断完成] -> 本视频自动归类为: 【{genre.upper()}】风格！")
+        from llm.llm_processor import local_genre_classify
+        genre = local_genre_classify(transcript, video_path.name)
+        log(f"🎬 [本地风格诊断] -> 本视频自动归类为: 【{genre.upper()}】风格！")
 
         # 自动同步焦点品类到 _main.txt（有数据用数据，无数据用当前视频品类）
         try:
@@ -733,6 +855,7 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
                     "hook_start": hook["start"],
                     "hook_end": hook["end"],
                     "banned_words": seg.get("banned_words", []),
+                    "subtitle_en": seg.get("subtitle_en", ""),
                     "fname": fname
                 })
 
@@ -781,6 +904,16 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
                         f"    💬 引导三连神弹幕：{seg.get('slogan_danmaku', '')}")
                 titles_lines.append("")
 
+            # 构建情绪字典供字幕渲染：按 (start, end) → {emotion, highlight}
+            seg_emotions = {}
+            for s in segments:
+                if "emotion" in s:
+                    seg_emotions[f"{s['start']:.2f}_{s['end']:.2f}"] = {
+                        "start": s["start"], "end": s["end"],
+                        "emotion": s.get("emotion", "neutral"),
+                        "highlight": s.get("highlight", False),
+                    }
+
             # 物理持久化元数据
             clips_info_path = platform_out_dir / "clips_info.json"
             with open(clips_info_path, "w", encoding="utf-8") as f:
@@ -788,6 +921,8 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
                     "video_path": str(video_path.absolute()),
                     "platform_name": platform_name,
                     "words_data": words_data,
+                    "srt_content": srt_content,
+                    "seg_emotions": seg_emotions,
                     "segments": metadata_segments,
                     "full_segments": analysis.get("cleaned_segments", segments)
                 }, f, ensure_ascii=False, indent=2)
@@ -876,6 +1011,7 @@ def global_auto_number_folders(clips_dir: Path):
 
 
 def main():
+    check_environment()
     start_time = time.time()
 
     # ── 【多模态极速模式适配】解析命令行参数、环境变量与全局配置文件 ──
