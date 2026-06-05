@@ -861,6 +861,124 @@ def apply_multi_agent_typo_reflection(final_segments: list[dict], raw_whisper_se
 
 
 # ==========================================
+# Pre-Stage: 转录预处理（纠错+情绪+翻译，一次 LLM 调用）
+# ==========================================
+
+def pre_stage_clean_transcript(segments: list[dict], log_callback=None) -> list[dict]:
+    """
+    【Pre-Stage：转录预处理】
+    在 Stage 1 之前，用一次 LLM 调用完成三件事：
+    1. Whisper 错别字修正（同音错字、漏字、多字）
+    2. 逐句情绪分类（neutral / anger / sad / happy / fear / scorn）
+    3. 英文翻译（为 bilingual 字幕模式预生成）
+
+    返回原地更新后的 segments（新增/修正 text, emotion, en 字段）。
+    """
+    if not segments or len(segments) == 0:
+        return segments
+
+    # 已由其他平台预处理过（Pre-Stage 结果视频级复用）
+    if segments[0].get("emotion") and segments[0].get("en"):
+        if log_callback:
+            log_callback("⏭️ [Pre-Stage] 检测到已有预处理结果（视频级缓存命中），跳过重复调用", "info")
+        return segments
+
+    # 检查配置开关（可关闭以节省成本）
+    try:
+        cfg_path = Path(__file__).resolve().parent.parent / "config.json"
+        cfg = json.loads(cfg_path.read_text())
+        if not cfg.get("enable_asr_auto_correct", True):
+            if log_callback:
+                log_callback("⏭️ [Pre-Stage] enable_asr_auto_correct=false，跳过预处理", "info")
+            return segments
+    except Exception:
+        pass
+
+    # 检查是否有可用 provider
+    pp, pm, fp, fm = router.resolve("asr_typo_fix")
+    if pp is None:
+        if log_callback:
+            log_callback("⏭️ [Pre-Stage] asr_typo_fix slot 已禁用，跳过预处理", "info")
+        return segments
+
+    BATCH_SIZE = 50  # 每批 50 条，输出约 3000 tokens，远低于 8192 上限
+
+    total = len(segments)
+    if log_callback:
+        batches = (total + BATCH_SIZE - 1) // BATCH_SIZE
+        log_callback(
+            f"🧹 [Pre-Stage] 转录预处理启动：{total} 条字幕 → 纠错+情绪+翻译 "
+            f"（分 {batches} 批，每批 ≤{BATCH_SIZE} 条，{pp.upper()}）", "info")
+
+    system_prompt = (
+        "你是专业的中文字幕校对员兼翻译。对每条字幕行执行以下三项任务：\n"
+        "1. 修正 Whisper 转录中的同音错别字（如「在见」→「再见」、「鸡同鸭讲」保留原样），保留说话人口语风格和语气词\n"
+        "2. 判断情绪（只能是以下之一：neutral, anger, sad, happy, fear, scorn）\n"
+        "3. 翻译为自然简洁的英文字幕（保持口语感，单行不超过 60 字符）\n\n"
+        "返回一个 JSON 对象，格式如下：\n"
+        '{"cleaned_segments": [\n'
+        '  {"start": 0.0, "end": 2.5, "text": "修正后的中文", "emotion": "neutral", "en": "English translation"},\n'
+        '  ...\n'
+        ']}\n'
+        "数组长度必须与输入行数完全一致，顺序保持一致。只返回 JSON，不要任何其他文字。"
+    )
+
+    try:
+        all_cleaned = []
+        for batch_idx in range(0, total, BATCH_SIZE):
+            batch_segs = segments[batch_idx:batch_idx + BATCH_SIZE]
+            lines = []
+            for seg in batch_segs:
+                lines.append(f"[{seg['start']:.1f}-{seg['end']:.1f}] {seg.get('text', '')}")
+            combined = "\n---\n".join(lines)
+
+            batch_num = batch_idx // BATCH_SIZE + 1
+            total_batches = (total + BATCH_SIZE - 1) // BATCH_SIZE
+            result = call_llm_with_fallback(
+                slot_name="asr_typo_fix",
+                system_prompt=system_prompt,
+                user_prompt=combined,
+                task_name=f"Pre-Stage 转录预处理 第{batch_num}/{total_batches}批（{len(batch_segs)}条）",
+                log_callback=log_callback,
+                max_tokens=8192,
+            )
+
+            cleaned = result.get("cleaned_segments", [])
+            if len(cleaned) != len(batch_segs):
+                if log_callback:
+                    log_callback(
+                        f"⚠️ [Pre-Stage] 第{batch_num}批返回行数({len(cleaned)})与输入({len(batch_segs)})不匹配，保留原始数据", "warn")
+                all_cleaned.extend(batch_segs)
+            else:
+                all_cleaned.extend(cleaned)
+
+        if len(all_cleaned) != total:
+            if log_callback:
+                log_callback(
+                    f"⚠️ [Pre-Stage] 总返回行数({len(all_cleaned)})≠输入({total})，保留原始数据", "warn")
+            return segments
+
+        # 原地更新 segments
+        for i, seg in enumerate(segments):
+            c = all_cleaned[i]
+            seg["text"] = c.get("text", seg.get("text", "")).strip()
+            emotion = c.get("emotion", "neutral").strip().lower()
+            if emotion in ("neutral", "anger", "sad", "happy", "fear", "scorn"):
+                seg["emotion"] = emotion
+            seg["en"] = c.get("en", seg.get("text", "")).strip()
+
+        if log_callback:
+            log_callback(
+                f"   ✓ [Pre-Stage] 完成：{total} 条字幕已修正+情绪标注+翻译", "ok")
+
+    except Exception as e:
+        if log_callback:
+            log_callback(f"⚠️ [Pre-Stage] 调用失败，回退原始转录: {e}", "warn")
+
+    return segments
+
+
+# ==========================================
 # 4. 三阶段多模型深度协同引擎 (Scenario A)
 # ==========================================
 
@@ -908,6 +1026,12 @@ def orchestrate_analysis_cooperative(
         log_callback("📈 成功装载历史播放数据反馈，正在将闭环学习 Few-Shot 动态注入提示词...", "ok")
 
     # ----------------------------------------------------
+    # ----------------------------------------------------
+    # PRE-STAGE: 转录预处理 — 一次 LLM 调用完成纠错+情绪+翻译
+    # 所有后续 Stage 都将基于干净文本进行分析
+    # ----------------------------------------------------
+    segments = pre_stage_clean_transcript(segments, log_callback)
+
     # STAGE 1: 逻辑初筛切片 (DeepSeek)
     # ----------------------------------------------------
     # 加载 Stage 1 专用 system prompt（不含 Stage 2/3 的封面标语/Hook/合规指令），
@@ -1002,7 +1126,10 @@ def orchestrate_analysis_cooperative(
                     vis_part = ""
                     if "visual_score" in ws:
                         vis_part = f" | 📷画面:{ws['visual_lbl']}({ws['visual_score']}/10)"
-                    meta_suffix = f" 【🔊声能:{ws['energy_lbl']} | ⚡语速:{ws['speed_lbl']}({ws['wps']}字/秒){vis_part} | 📈综合高能情绪指数:{ws['emotion_idx']}】"
+                    # 注入 Pre-Stage LLM 语义情绪标注（非 neutral 才显示，节约 token）
+                    emo_label = ws.get("emotion", "")
+                    emo_part  = f" | 💬语义情绪:{emo_label}" if emo_label and emo_label != "neutral" else ""
+                    meta_suffix = f" 《🔊声能:{ws['energy_lbl']} | ⚡语速:{ws['speed_lbl']}({ws['wps']}字/秒){vis_part}{emo_part} | 📈综合高能情绪指数:{ws['emotion_idx']}》"
                 clip_texts.append(
                     f"[{ws['start']:.2f}-{ws['end']:.2f}] {ws.get('text', '')}{meta_suffix}")
         c["original_context"] = "\n".join(clip_texts)
@@ -1269,20 +1396,32 @@ def orchestrate_analysis_cooperative(
             m["slogan_danmaku"] = s3_segs[idx].get("slogan_danmaku", "")
             final_segments.append(m)
 
-    # 🔮 触发 AI 多智能体反思自愈纠错系统，彻底清洗 ASR 错别字与同音字硬伤！
+    # 🔮 多智能体反思自愈纠错系统 — 仅在 Pre-Stage 未运行时启用
+    # Pre-Stage 已修正全量 ASR 文本，Stage 1-3 基于干净输入生成的 title/slogan 无需二次纠错
+    _skip_reflection = False
     try:
-        final_segments = apply_multi_agent_typo_reflection(
-            final_segments, segments, log_callback)
-    except Exception as typo_err:
+        _cfg = json.loads((Path(__file__).resolve().parent.parent / "config.json").read_text())
+        if _cfg.get("enable_asr_auto_correct", True):
+            _skip_reflection = True
+    except Exception:
+        pass
+    if _skip_reflection:
         if log_callback:
-            log_callback(
-                f"⚠️ 多智能体自愈纠错系统发生异常: {typo_err}，已跳过纠错流程以保证核心剪辑不受影响。", "warn")
+            log_callback("⏭️ [多智能体纠错] 已由 Pre-Stage 完成转录修正，跳过重复检查", "info")
+    else:
+        try:
+            final_segments = apply_multi_agent_typo_reflection(
+                final_segments, segments, log_callback)
+        except Exception as typo_err:
+            if log_callback:
+                log_callback(
+                    f"⚠️ 多智能体自愈纠错系统发生异常: {typo_err}，已跳过纠错流程以保证核心剪辑不受影响。", "warn")
 
     if log_callback:
         log_callback(
             f"🎉 恭喜！三阶段模型深度协同管线执行圆满成功！共输出 {len(final_segments)} 个顶级合规爆款切片！", "ok")
 
-    return {"segments": final_segments}
+    return {"segments": final_segments, "cleaned_segments": segments}
 
 
 def local_genre_classify(transcript_sample: str, video_name: str) -> str:
