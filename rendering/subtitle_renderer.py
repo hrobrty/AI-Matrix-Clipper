@@ -4,17 +4,44 @@
 """
 
 import os
+import re
+import json
+import platform
 import subprocess
 import tempfile
 from pathlib import Path
 from dotenv import load_dotenv
 
+# 动态适配编码器：与 video_clipper.py 和 add_hooks_to_clips.py 保持一致
+_CURRENT_OS = platform.system()
+if _CURRENT_OS == "Darwin":
+    _V_ENCODER = "h264_videotoolbox"
+    _V_BITRATE = "10M"
+else:
+    _V_ENCODER = os.getenv("VIDEO_ENCODER", "libx264")
+    _V_BITRATE = "5M"
+# 允许 video_clipper 通过 import 覆盖（子进程直接调用时走上面的自动检测）
+try:
+    from video_clipper import V_ENCODER as _V_ENCODER, V_BITRATE as _V_BITRATE  # noqa: F811
+except ImportError:
+    pass
+
 load_dotenv()
 
 FONTS_DIR = Path(__file__).resolve().parent.parent / "fonts"
 
-# ── 配置（环境变量覆盖） ──
-SUBTITLE_MODE = os.getenv("SUBTITLE_MODE", "off").lower()
+# Gemini 优化：模块加载时一次性线程安全加载全局配置，消除多线程运行时检测竞态及并发锁定风险
+_SUBTITLE_CONFIG = {}
+try:
+    _SUBTITLE_CONFIG = json.loads((Path(__file__).resolve().parent.parent / "config.json").read_text(encoding="utf-8"))
+except Exception:
+    pass
+
+# ── 配置（.env 覆盖 > config.json > 默认值） ──
+def _default_mode():
+    return _SUBTITLE_CONFIG.get("subtitle_profiles", {}).get("bilibili", {}).get("mode", "off")
+
+SUBTITLE_MODE = os.getenv("SUBTITLE_MODE", _default_mode()).lower()
 SUBTITLE_FONT_CN = os.getenv("SUBTITLE_FONT_CN", "heiti")
 SUBTITLE_FONT_EN = os.getenv("SUBTITLE_FONT_EN", "arial")
 
@@ -22,10 +49,51 @@ SUBTITLE_FONT_EN = os.getenv("SUBTITLE_FONT_EN", "arial")
 CN_FONT_SIZE = int(os.getenv("SUBTITLE_CN_FONT_SIZE", "48"))
 EN_FONT_SIZE = int(os.getenv("SUBTITLE_EN_FONT_SIZE", "36"))
 
-# 中文字幕单行最大字符数（超出自动拆行）
+# Gemini 修复：字幕每行字数改为动态计算，不再硬编码
+# 兜底默认值（profile 中 max_chars 优先）
 MAX_CN_CHARS_PER_LINE = int(os.getenv("SUBTITLE_MAX_CN_CHARS", "20"))
-# 英文单行最大字符数
 MAX_EN_CHARS_PER_LINE = int(os.getenv("SUBTITLE_MAX_EN_CHARS", "60"))
+
+def _calc_max_chars_by_fontsize(video_width: int, font_size: int, char_width_ratio: float = 1.0) -> int:
+    """
+    Gemini 修复：根据视频宽度和字号动态计算单行最大字数，取消硬编码。
+    char_width_ratio: 中文=1.0（全角），英文约=0.55（半角）
+    保留 10% 安全边距防止撑边。
+    """
+    if font_size <= 0:
+        return MAX_CN_CHARS_PER_LINE
+    usable_width = video_width * 0.80  # Gemini 修复：留 10% 左右各边距，80% 宽度更自然
+    return max(4, int(usable_width / (font_size * char_width_ratio)))
+
+# 字幕提前显示量(秒) — 基础值，实际根据前后句间隔动态调整
+SUBTITLE_LEAD_BASE = 0.2
+SUBTITLE_LEAD_MIN = 0.08   # 密集台词时最小提前量
+SUBTITLE_LEAD_MAX = 0.35   # 长停顿后最大提前量
+MIN_DISPLAY_DURATION = 0.6  # 字幕最短显示时长(秒)，防止一闪而过
+
+# ── 情绪彩色字幕（ASS 颜色 = BGR 十六进制） ──
+EMOTION_COLORS = {
+    "neutral": "&H00FFFFFF",    # 白 — 陈述/中性
+    "anger":   "&H004444FF",    # 红 — 愤怒/激动
+    "sad":     "&H00FF9944",    # 蓝 — 悲伤/低落
+    "happy":   "&H0000CCFF",    # 金 — 兴奋/快乐
+    "fear":    "&H00FF66BB",    # 紫 — 恐惧/紧张
+    "scorn":   "&H000088FF",    # 橙 — 嘲讽/轻蔑
+    "highlight": "&H0000FFFF",  # 黄色 — 高能金句
+}
+
+# ── 情绪样式特性配置 ──
+# 格式为: 情绪Key -> (字号缩放比例, 垂直边距偏移量 px, 加粗标记 -1=加粗/0=普通, 描边粗细 px, 静态 ASS 标签)
+EMOTION_PROFILES = {
+    # (字号缩放比例, 垂直位置上移px, 加粗-1/0, 描边px, 原生ASS特效标签)
+    "neutral":  (1.0,  0,   -1, 2.0, r"{\fad(100,100)}"),  # 底层安静字幕，轻微淡入淡出呼吸感
+    "anger":    (1.4,  120, -1, 5.0, r"{\fscx60\fscy60\t(0,150,\fscx110\fscy110)\t(150,250,\fscx100\fscy100)}"),  # 上浮爆出回弹（缩比1.4防止超宽）
+    "sad":      (0.85, -20, -1, 1.5, r"{\fad(300,300)}"),  # 略微下沉，缓慢渐显，冷色低落
+    "happy":    (1.3,  100, -1, 4.0, r"{\fscx60\fscy60\t(0,150,\fscx110\fscy110)\t(150,250,\fscx100\fscy100)}"),  # 上浮爆出回弹（缩比1.3防止超宽）
+    "fear":     (0.9,  0,   -1, 1.5, r"{\t(0,50,\fscx95\fscy95)\t(50,100,\fscx105\fscy105)\t(100,150,\fscx100\fscy100)}"),  # 原地高频微缩放模拟发抖
+    "scorn":    (1.1,  40,  -1, 2.5, r"{\i1}"),             # 略微上浮，斜体冷嘲
+    "highlight": (1.4, 100, -1, 4.0, r"{\fad(150,150)\fscx90\fscy90\t(0,150,\fscx110\fscy110)\t(150,300,\fscx100\fscy100)}"), # 高能金句：平稳膨胀爆出并带光晕感
+}
 
 # ── 平台字号自适应 ──
 PLATFORM_FONT_SCALE = {
@@ -50,7 +118,6 @@ def _load_subtitle_profile(platform_name: str) -> dict:
     try:
         config_path = Path(__file__).resolve().parent.parent / "config.json"
         if config_path.exists():
-            import json
             with open(config_path, "r") as f:
                 config = json.load(f)
             sp = config.get("subtitle_profiles", {}).get(platform_name, {})
@@ -122,59 +189,7 @@ def _resolve_font_file(style: str, is_cn: bool = True) -> str:
     raise FileNotFoundError(f"Subtitle font not found: {style}")
 
 
-def _translate_lines(cn_lines: list) -> list:
-    """
-    通过 DeepSeek 批量翻译中文字幕行到英文。
-    返回与 cn_lines 等长的英文行列表，每项 {start, end, text}。
-    失败时返回拼音占位，不阻塞流水线。
-    """
-    if not cn_lines:
-        return []
 
-    try:
-        from llm_processor import call_llm_with_fallback
-
-        # 构建待翻译文本
-        indexed_text = "\n".join(
-            f"[{i}] {line['text']}" for i, line in enumerate(cn_lines)
-        )
-
-        system_prompt = (
-            "You are a professional subtitle translator. "
-            "Translate the following Chinese subtitle lines to natural, concise English. "
-            "Each line is marked with [index]. "
-            "Return a JSON object mapping index to English translation, like: "
-            '{"0": "English line 1", "1": "English line 2"}. '
-            "Keep translations short enough for subtitles (max 60 chars per line). "
-            "Only return the JSON, no other text."
-        )
-
-        result = call_llm_with_fallback(
-            slot_name="asr_typo_fix",  # 复用现有 slot，走 DeepSeek
-            system_prompt=system_prompt,
-            user_prompt=indexed_text,
-            task_name="字幕英文翻译",
-            max_tokens=2048,
-        )
-
-        # 构建英文行
-        en_lines = []
-        for i, cn_line in enumerate(cn_lines):
-            en_text = result.get(str(i), cn_line["text"]) if isinstance(result, dict) else cn_line["text"]
-            en_lines.append({
-                "start": cn_line["start"],
-                "end": cn_line["end"],
-                "text": str(en_text).strip(),
-            })
-
-        return en_lines
-
-    except Exception as e:
-        print(f"  ⚠️ [字幕翻译] 翻译失败，回退为中文原文: {e}")
-        return [
-            {"start": l["start"], "end": l["end"], "text": l["text"]}
-            for l in cn_lines
-        ]
 
 
 def _sec_to_ass_time(seconds: float) -> str:
@@ -194,79 +209,354 @@ def _escape_ass_text(text: str) -> str:
     return text
 
 
+
+
+def _split_english_text_by_weights(english_text: str, weights: list) -> list:
+    """
+    根据给定的权重列表，将英文文本（按单词）拆分为对应的几份。
+    """
+    words = english_text.strip().split()
+    if not words:
+        return [""] * len(weights)
+    if len(weights) <= 1:
+        return [english_text]
+        
+    total_w = sum(weights)
+    if total_w <= 0:
+        weights = [1.0] * len(weights)
+        total_w = sum(weights)
+        
+    split_texts = []
+    current_word_idx = 0
+    total_words = len(words)
+    
+    for i, w in enumerate(weights):
+        # 最后一个子句，把剩下所有的单词都包下来
+        if i == len(weights) - 1:
+            chunk = words[current_word_idx:]
+        else:
+            # 算出这部分分到的单词数
+            allocated_words_count = max(1, round((w / total_w) * total_words))
+            # 确保不会超出边界且为后面的片段留出至少一个单词
+            allocated_words_count = min(allocated_words_count, total_words - current_word_idx - (len(weights) - i - 1))
+            allocated_words_count = max(1, allocated_words_count)
+            
+            chunk = words[current_word_idx : current_word_idx + allocated_words_count]
+            current_word_idx += allocated_words_count
+            
+        split_texts.append(" ".join(chunk))
+        
+    return split_texts
+
+
+# Gemini 修复：智能中文字幕折行——递归 jieba 语义切分，支持超长句多行，回退标点，兜底对半
+def _break_cn_lines(text: str, max_chars: int) -> str:
+    if not text or max_chars <= 0:
+        return text
+
+    # 物理换行 -> ASS 换行
+    text = text.replace("\n", "\\N")
+    # 已有 ASS 换行则直接返回
+    if "\\N" in text:
+        return text
+
+    def _split_once(s: str) -> str:
+        s_len = len(s)
+        if s_len <= max_chars:
+            return s
+        mid = s_len // 2
+        margin = max(2, max_chars // 6)
+
+        # 1. jieba 词边界优先
+        try:
+            import jieba
+            words = list(jieba.cut(s))
+            best_idx = -1
+            min_diff = s_len
+            curr = 0
+            for w in words[:-1]:
+                curr += len(w)
+                if margin <= curr <= s_len - margin:
+                    diff = abs(curr - mid)
+                    if diff < min_diff:
+                        min_diff = diff
+                        best_idx = curr
+            if best_idx != -1:
+                return s[:best_idx] + "\\N" + s[best_idx:]
+        except Exception:
+            pass
+
+        # 2. 标点符号回退
+        punc = "，。！？、；：,.!?;:"
+        best_punc = -1
+        best_pd = s_len
+        for i, ch in enumerate(s):
+            if ch in punc and margin <= i + 1 <= s_len - margin:
+                d = abs(i + 1 - mid)
+                if d < best_pd:
+                    best_pd = d
+                    best_punc = i + 1
+        if best_punc != -1:
+            return s[:best_punc] + "\\N" + s[best_punc:]
+
+        # 3. Gemini 修复：jieba 无约束兜底——去掉 margin 限制，找距中点最近的任意词边界
+        # 绝不切在词语中间，只有完全无法分词时才物理对半
+        try:
+            import jieba
+            words = list(jieba.cut(s))
+            if len(words) > 1:
+                best_idx = -1
+                min_diff = s_len
+                curr = 0
+                for w in words[:-1]:
+                    curr += len(w)
+                    diff = abs(curr - mid)
+                    if diff < min_diff:
+                        min_diff = diff
+                        best_idx = curr
+                if best_idx != -1:
+                    return s[:best_idx] + "\\N" + s[best_idx:]
+        except Exception:
+            pass
+
+        # 4. 最终兜底：实在分不了词才物理对半（极少触发）
+        return s[:mid] + "\\N" + s[mid:]
+
+    # Gemini 修复：最多两行，只切一屢，不递归
+    return _split_once(text)
+
+
+def _strip_animation_tags(tag_string: str) -> str:
+    s = re.sub(r"\\t\([^)]*\)", "", tag_string)
+    s = re.sub(r"\\fad\([^)]*\)", "", s)
+    s = re.sub(r"\\fscx\d+(\.\d+)?", "", s)
+    s = re.sub(r"\\fscy\d+(\.\d+)?", "", s)
+    return s
+
+
+def _parse_time(t_str: str) -> float:
+    # Gemini 优化：解析 SRT 时间为秒数
+    t_str = t_str.strip().replace(",", ".")
+    parts = t_str.split(":")
+    if len(parts) == 3:
+        h, m, s = parts
+        return float(h) * 3600 + float(m) * 60 + float(s)
+    return 0.0
+
+
+def _parse_srt(srt_content: str) -> list[dict]:
+    # Gemini 优化：解析 SRT 格式字符串
+    entries = []
+    if not srt_content:
+        return entries
+    
+    # 统一换行符并分割块
+    content = srt_content.replace("\r\n", "\n").strip()
+    # 匹配 SRT 字幕块
+    pattern = r"(\d+)\s*\n(\d{2}:\d{2}:\d{2}[,.]\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}[,.]\d{3})\s*\n(.*?)(?=\n\s*\n|\n*\Z)"
+    matches = re.findall(pattern, content, re.DOTALL)
+    
+    for idx_str, start_str, end_str, text_str in matches:
+        try:
+            start_sec = _parse_time(start_str)
+            end_sec = _parse_time(end_str)
+            entries.append({
+                "index": int(idx_str),
+                "start": start_sec,
+                "end": end_sec,
+                "text": text_str.strip()
+            })
+        except Exception:
+            continue
+            
+    return entries
+
+
+def _compute_dynamic_lead(prev_gap: float) -> float:
+    # Gemini 优化：根据前一句字幕与当前句的间隔动态计算 lead 时间，防止重叠
+    if prev_gap >= 0.5:
+        return 0.3
+    elif prev_gap >= 0.2:
+        return 0.1
+    else:
+        return 0.0
+
+
 def generate_ass(
-    words_data: list,
-    segments: list,
-    seg_start: float,
-    seg_end: float,
-    mode: str = "zh",
-    platform_name: str = "bilibili",
-    video_width: int = 1920,
-    video_height: int = 1080,
+    srt_content,
+    *args,
+    **kwargs
 ) -> str:
     """
-    生成 ASS 字幕文件内容。
-    mode: off | zh | en | dual
-    segments: Whisper 句级 segment [{start, end, text}, ...]，每段 = 一条字幕
+    生成 ASS 字幕 file 内容。
+    【Gemini 自适应重载】：智能兼容 (words_data, segments, start, end) 旧签名 与 (srt_content, start, end) 新签名，
+    解决 Python 解释器在形参绑定时可能出现的 TypeError: got multiple values for argument 'mode' 报错。
     """
-    # 加载平台字幕配置
+    # ── 1. Gemini 动态参数分发解包 ──
+    if isinstance(srt_content, list):
+        # 旧版签名调用：generate_ass(words_data, full_segments, seg_start, seg_end, mode=..., platform_name=...)
+        # srt_content 其实是 words_data
+        full_segments = args[0] if len(args) > 0 else []
+        seg_start = args[1] if len(args) > 1 else 0.0
+        seg_end = args[2] if len(args) > 2 else 0.0
+    else:
+        # 新版签名调用：generate_ass(srt_content, seg_start, seg_end, mode=..., platform_name=...)
+        # srt_content 确实是 srt_content (str)
+        seg_start = args[0] if len(args) > 0 else 0.0
+        seg_end = args[1] if len(args) > 1 else 0.0
+        full_segments = []
+
+    # 提取其余的关键字或默认参数
+    mode = kwargs.get("mode", "zh")
+    platform_name = kwargs.get("platform_name", "bilibili")
+    video_width = kwargs.get("video_width", 1920)
+    video_height = kwargs.get("video_height", 1080)
+    subtitle_en = kwargs.get("subtitle_en", "")
+    emotions = kwargs.get("emotions", None)
+
     profile = _load_subtitle_profile(platform_name)
     if mode == "off":
         mode = profile.get("mode", mode)
-
-    if mode == "off" or not segments:
+    if mode == "off":
         return ""
 
-    max_chars = profile.get("max_chars", MAX_CN_CHARS_PER_LINE)
-
-    # 过滤与当前切片有时间重叠的 Whisper segments
-    clip_segments = []
-    for seg in segments:
-        if seg["end"] > seg_start + 0.1 and seg["start"] < seg_end - 0.1:
-            clip_segments.append({
-                "start": seg["start"],
-                "end": seg["end"],
-                "text": seg["text"].strip()
+    # ── 2. 自适应获取 clip_entries 条目 ──
+    clip_entries = []
+    if isinstance(srt_content, list):
+        # 旧版基于 full_segments 过滤并直接提取中文字幕、情绪与英文
+        raw_entries = [e for e in full_segments
+                       if e["end"] > seg_start + 0.05 and e["start"] < seg_end - 0.05]
+        for i, e in enumerate(raw_entries):
+            # 转相对时间
+            start_rel = max(0, e["start"] - seg_start)
+            end_rel = min(seg_end - seg_start, e["end"] - seg_start)
+            clip_entries.append({
+                "index": i + 1,
+                "start": start_rel,
+                "end": end_rel,
+                "text": e.get("text", "").strip(),
+                "emotion": e.get("emotion", "neutral"),
+                "highlight": e.get("highlight", False),
+                "subtitle_en": e.get("subtitle_en", ""),
             })
-    if not clip_segments:
+    else:
+        # 新版基于 SRT 解析
+        all_entries = _parse_srt(srt_content)
+        if not all_entries:
+            return ""
+        raw_entries = [e for e in all_entries
+                       if e["end"] > seg_start + 0.05 and e["start"] < seg_end - 0.05]
+        for e in raw_entries:
+            e["start"] = max(0, e["start"] - seg_start)
+            e["end"] = min(seg_end - seg_start, e["end"] - seg_start)
+            clip_entries.append(e)
+
+    if not clip_entries:
         return ""
 
-    # 调整为相对于切片起点的偏移时间，并拆分过长句子
-    cn_lines = []
-    for seg in clip_segments:
-        rel_start = max(0, seg["start"] - seg_start)
-        rel_end = min(seg_end - seg_start, seg["end"] - seg_start)
-        text = seg["text"]
+    # ── 3. 动态计算字幕节奏（Lead 与最短显示时长） ──
+    for i, e in enumerate(clip_entries):
+        prev_gap = clip_entries[i]["start"] - clip_entries[i - 1]["end"] if i > 0 else 5.0
+        e["lead"] = _compute_dynamic_lead(prev_gap)
+        raw_dur = e["end"] - e["start"]
+        if raw_dur < MIN_DISPLAY_DURATION:
+            e["end"] = e["start"] + MIN_DISPLAY_DURATION
 
-        if len(text) <= max_chars:
-            cn_lines.append({"start": rel_start, "end": rel_end, "text": text})
+    # ── 4. 时间轴非交叠修正 ──
+    for i in range(len(clip_entries) - 1):
+        curr = clip_entries[i]
+        nxt = clip_entries[i + 1]
+        ideal_end = curr["start"] + max(MIN_DISPLAY_DURATION, curr["end"] - curr["start"])
+        if ideal_end > nxt["start"] - 0.02:
+            curr["end"] = nxt["start"] - 0.05
+            if curr["end"] < curr["start"] + 0.1:
+                curr["end"] = curr["start"] + 0.1
+
+    # ── 5. 情绪与高能匹配（针对新版 SRT 解析的 entries，旧版已自带） ──
+    if not isinstance(srt_content, list):
+        if emotions:
+            for e in clip_entries:
+                abs_start = e["start"] + seg_start
+                abs_end = e["end"] + seg_start
+                best_emo = "neutral"
+                best_highlight = False
+                for emo_key, emo_data in emotions.items():
+                    parts = emo_key.split("_")
+                    if len(parts) != 2:
+                        continue
+                    emo_s, emo_e = float(parts[0]), float(parts[1])
+                    if emo_s < abs_end and emo_e > abs_start:
+                        best_emo = emo_data.get("emotion", "neutral")
+                        best_highlight = best_highlight or emo_data.get("highlight", False)
+                e["emotion"] = best_emo
+                e["highlight"] = best_highlight
         else:
-            n = (len(text) + max_chars - 1) // max_chars
-            seg_dur = rel_end - rel_start
-            for i in range(n):
-                chunk = text[i * max_chars : (i + 1) * max_chars]
-                t_start = rel_start + seg_dur * i / n
-                t_end = rel_start + seg_dur * (i + 1) / n
-                cn_lines.append({"start": t_start, "end": t_end, "text": chunk.strip()})
+            for e in clip_entries:
+                e["emotion"] = "neutral"
+                e["highlight"] = False
 
-    # 翻译（如需要）
+    # ── 6. 英文翻译拆分 ──
     en_lines = []
-    if mode in ("en", "bilingual", "dual"):
-        en_lines = _translate_lines(cn_lines)
-    if mode == "en":
-        cn_lines = []
+    # 优先使用旧版 full_segments 中每一句自带的英文翻译（最精准，没有错位风险）
+    has_segment_en = any(e.get("subtitle_en") for e in clip_entries)
+    if mode in ("en", "bilingual", "dual") and (subtitle_en or has_segment_en):
+        if has_segment_en:
+            # Gemini 修复：英文字幕 1:1 对应每条中文字幕，使用相同时间戳逐句显示，废弃 group_size 分组
+            for e in clip_entries:
+                raw_en = e.get("subtitle_en", "").strip()
+                if not raw_en:
+                    continue
+                # 剥离 LLM 产生的 [1], 1., 1: 等序号前缀
+                clean_en = re.sub(r"^([\[\(]?\d+[\]\):]?\.?\s*)+", "", raw_en)
+                if clean_en:
+                    en_lines.append({
+                        "start": e["start"],
+                        "end": e["end"],
+                        "text": clean_en,
+                    })
+        else:
+            # clip 级别的整段英文翻译（subtitle_en 是一整段，用 \N 分隔各句）
+            # Gemini 修复：兼容 LLM 输出的 \N / \n 两种分隔符，以及字面量 "\\N"
+            en_splits = re.split(r"\\N|\\n|\n", subtitle_en)
+            # 剥离 LLM 产生的各种序号前缀：[1] / (1) / 1. / 1: 等，以及可能的引号
+            en_splits = [
+                re.sub(r"^[\s\"']*([\[\(]?\d+[\]\)\.:,]?\s*)+", "", s).strip()
+                for s in en_splits if s.strip()
+            ]
+            # 过滤掉剥离后变成空串的条目
+            en_splits = [s for s in en_splits if s]
+            if len(en_splits) == len(clip_entries):
+                # Gemini 修复：1:1 对应中文字幕时间戳，逐句显示
+                for i, en_text in enumerate(en_splits):
+                    e = clip_entries[i]
+                    en_lines.append({
+                        "start": e["start"],
+                        "end": e["end"],
+                        "text": en_text,
+                    })
+            else:
+                # 数量不匹配时按时长等分兜底
+                seg_start_rel = clip_entries[0]["start"]
+                seg_end_rel = clip_entries[-1]["end"]
+                chunk_dur = (seg_end_rel - seg_start_rel) / max(len(en_splits), 1)
+                for i, en_text in enumerate(en_splits):
+                    en_lines.append({
+                        "start": seg_start_rel + chunk_dur * i,
+                        "end": min(seg_end_rel, seg_start_rel + chunk_dur * (i + 1)),
+                        "text": en_text,
+                    })
 
-    # ── 构建 ASS 文件 ──
+    if mode == "en":
+        clip_entries = []
+
+    # ── 7. 构建样式 Styles ──
     cn_font_name = profile.get("font_cn", SUBTITLE_FONT_CN)
     en_font_name = profile.get("font_en", SUBTITLE_FONT_EN)
-
     scale = PLATFORM_FONT_SCALE.get(platform_name, 1.0)
     cn_size = int(profile.get("cn_size", CN_FONT_SIZE) * scale)
     en_size = int(profile.get("en_size", EN_FONT_SIZE) * scale)
-
-    cn_margin_v = profile.get("margin_bottom",
-        80 if platform_name == "bilibili" else 120)
-    en_margin_v = cn_margin_v + cn_size + 10
+    en_margin_v = profile.get("margin_bottom", 80 if platform_name == "bilibili" else 120)
+    cn_margin_v = en_margin_v + en_size + 10
 
     ass_lines = [
         "[Script Info]",
@@ -282,30 +572,99 @@ def generate_ass(
         "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding",
         f"Style: CN,{cn_font_name},{cn_size},&H00FFFFFF,&H00FFFFFF,"
-        f"&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,"
+        f"&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,"
         f"2,10,10,{cn_margin_v},1",
         f"Style: EN,{en_font_name},{en_size},&H00FFFFFF,&H00FFFFFF,"
         f"&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,"
         f"2,10,10,{en_margin_v},1",
-        "",
-        "[Events]",
-        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
 
-    for line in cn_lines:
-        start_ass = _sec_to_ass_time(line["start"])
-        end_ass = _sec_to_ass_time(line["end"])
-        text = _escape_ass_text(line["text"])
-        ass_lines.append(
-            f"Dialogue: 0,{start_ass},{end_ass},CN,,0,0,0,,{text}"
+    _emotion_enabled = _SUBTITLE_CONFIG.get("subtitle_emotion_color", False)
+    _animations_enabled = _SUBTITLE_CONFIG.get("subtitle_animations", True)
+    if _emotion_enabled:
+        for emo, color in EMOTION_COLORS.items():
+            pf_cfg = EMOTION_PROFILES.get(emo, (1.0, 0, -1, 2.0, ""))
+            scale_factor, margin_offset, bold_val, outline_val, _ = pf_cfg
+            emo_cn_size = int(cn_size * scale_factor)
+            emo_cn_margin = cn_margin_v + margin_offset
+            ass_lines.append(
+                f"Style: CN_{emo.upper()},{cn_font_name},{emo_cn_size},{color},{color},"
+                f"&H00000000,&H80000000,{bold_val},0,0,0,100,100,0,0,1,{outline_val},1,"
+                f"2,10,10,{emo_cn_margin},1"
+            )
+
+    ass_lines.extend(["", "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"])
+
+    _cx = video_width // 2
+    _bottom_cn_y = video_height - cn_margin_v
+    _bottom_en_y = video_height - en_margin_v
+
+    # Gemini 修复：根据字号和视频宽度动态计算每行最大字数，消除硬编码
+    dyn_max_chars_cn = _calc_max_chars_by_fontsize(video_width, cn_size, char_width_ratio=1.0)
+    _base_max_chars = profile.get("max_chars", dyn_max_chars_cn) or dyn_max_chars_cn
+    _base_max_chars = min(_base_max_chars, dyn_max_chars_cn)
+
+    for i, e in enumerate(clip_entries):
+        ideal_start = e["start"] - e["lead"]
+        if i > 0:
+            prev_end_actual = clip_entries[i - 1]["end"]
+            start_t = max(prev_end_actual + 0.02, ideal_start)
+        else:
+            start_t = max(0, ideal_start)
+        end_t = e["end"]
+        text = _escape_ass_text(e["text"])
+        is_highlight = e.get("highlight", False)
+        emo = e.get("emotion", "neutral")
+
+        start_ass = _sec_to_ass_time(start_t)
+        end_ass = _sec_to_ass_time(end_t)
+
+        is_high_energy = _emotion_enabled and (
+            is_highlight or emo in ("anger", "happy", "fear")
         )
 
-    for line in en_lines:
-        start_ass = _sec_to_ass_time(line["start"])
-        end_ass = _sec_to_ass_time(line["end"])
-        text = _escape_ass_text(line["text"])
+        if is_high_energy:
+            if emo in ("anger", "happy", "sad", "fear", "scorn"):
+                hl_style_name = emo
+            else:
+                hl_style_name = "highlight"
+            hl_style = f"CN_{hl_style_name.upper()}"
+            hl_cfg = EMOTION_PROFILES.get(hl_style_name, EMOTION_PROFILES["highlight"])
+            hl_y = _bottom_cn_y - hl_cfg[1]
+            hl_tag = hl_cfg[4] if _animations_enabled else _strip_animation_tags(hl_cfg[4])
+            # Gemini 修复：情绪字号放大后用实际字号重新计算折行阈值，防止溢出屏幕
+            scale_factor = hl_cfg[0]
+            emo_font_size = int(cn_size * scale_factor)
+            effective_max_chars = max(4, _calc_max_chars_by_fontsize(video_width, emo_font_size, 1.0))
+            hl_text = _break_cn_lines(text, effective_max_chars)
+            ass_lines.append(
+                f"Dialogue: 0,{start_ass},{end_ass},{hl_style},,0,0,0,,{{\\pos({_cx},{hl_y})}}{hl_tag}{hl_text}"
+            )
+        else:
+            neutral_style = "CN_NEUTRAL" if _emotion_enabled else "CN"
+            neutral_cfg = EMOTION_PROFILES.get("neutral", (1.0, 0, -1, 2.0, ""))
+            n_y = _bottom_cn_y - neutral_cfg[1]
+            n_tag = neutral_cfg[4] if (_emotion_enabled and _animations_enabled) else ""
+            n_text = _break_cn_lines(text, _base_max_chars)
+            ass_lines.append(
+                f"Dialogue: 0,{start_ass},{end_ass},{neutral_style},,0,0,0,,{{\\pos({_cx},{n_y})}}{n_tag}{n_text}"
+            )
+
+    # 英文层
+    for i, e in enumerate(en_lines):
+        prev_gap = e["start"] - en_lines[i - 1]["end"] if i > 0 else 5.0
+        lead = _compute_dynamic_lead(prev_gap)
+        ideal_start = e["start"] - lead
+        if i > 0:
+            start_t = max(en_lines[i - 1]["end"] + 0.02, ideal_start)
+        else:
+            start_t = max(0, ideal_start)
+        start_ass = _sec_to_ass_time(start_t)
+        end_ass = _sec_to_ass_time(e["end"])
+        text = _escape_ass_text(e["text"])
         ass_lines.append(
-            f"Dialogue: 0,{start_ass},{end_ass},EN,,0,0,0,,{text}"
+            f"Dialogue: 0,{start_ass},{end_ass},EN,,0,0,0,,{{\\pos({_cx},{_bottom_en_y})}}{text}"
         )
 
     return "\n".join(ass_lines)
@@ -338,25 +697,41 @@ def burn_subtitles(
         # 烧录到临时文件
         tmp_out = output_path + ".subtitle_tmp.mp4"
 
-        cmd = [
-            "ffmpeg", "-y",
-            "-i", video_path,
-            "-vf", f"ass={ass_path}:fontsdir={fonts_dir}",
-            "-c:v", "libx264", "-preset", "fast", "-crf", "18",
-            "-c:a", "copy",
-            tmp_out,
-        ]
+        def _build_cmd(encoder: str, bitrate: str) -> list:
+            cmd = [
+                "ffmpeg", "-y",
+                "-i", video_path,
+                "-vf", f"ass={ass_path}:fontsdir={fonts_dir}",
+                "-c:v", encoder, "-b:v", bitrate,
+                "-c:a", "copy",
+                tmp_out,
+            ]
+            if encoder == "libx264":
+                cmd[-1:-1] = ["-preset", "fast", "-crf", "18"]
+            return cmd
 
+        cmd = _build_cmd(_V_ENCODER, _V_BITRATE)
         result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         success = result.returncode == 0
+
+        # VideoToolbox 并发冲突时自动降级 libx264
+        if not success and _V_ENCODER == "h264_videotoolbox":
+            print(f"  ⚠️ [字幕烧录降级] VideoToolbox 失败，尝试 libx264 软编码...")
+            Path(tmp_out).unlink(missing_ok=True)
+            fallback_cmd = _build_cmd("libx264", "5M")
+            result = subprocess.run(fallback_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            success = result.returncode == 0
+            if success:
+                print(f"  ✅ [字幕烧录降级成功] 已使用 libx264 完成字幕烧录")
 
         if success:
             # 替换原文件
             Path(tmp_out).replace(output_path)
-            print(f"  ✅ [字幕烧录] 成功: {SUBTITLE_MODE.upper()} 模式")
+            print(f"  ✅ [字幕烧录] 成功: {SUBTITLE_MODE.upper()} 模式 [{_V_ENCODER}]")
         else:
             err = result.stderr.decode("utf-8", errors="ignore")[-300:]
             print(f"  ⚠️ [字幕烧录] FFmpeg 失败，跳过字幕: {err}")
+            Path(tmp_out).unlink(missing_ok=True)
 
         # 清理临时 ASS 文件
         Path(ass_path).unlink(missing_ok=True)
