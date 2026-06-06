@@ -294,7 +294,7 @@ def transcribe(audio_path: str, model_name: str = "small", device: str = "cpu", 
             try:
                 import subprocess
                 import sys
-                # Gemini 修复：自动为本地环境安装 zhconv 依赖，打通繁简自愈逻辑
+                # antigravity: 自动为本地环境安装 zhconv 依赖，打通繁简自愈逻辑
                 subprocess.run(
                     [sys.executable, "-m", "pip", "install", "zhconv==1.4.3"],
                     check=True,
@@ -620,7 +620,7 @@ def extract_visual_dynamism_timeline(video_path: str, duration: float, target_se
     if platform.system() == "Darwin" or duration > 600:
         reason = "macOS 系统 (OpenCV-FFMPEG 频繁空降易死锁)" if platform.system() == "Darwin" else f"超长视频 ({duration/60:.1f}分钟)"
         print(f"  📷 [多模态视觉雷达] 检测到 {reason}，自动启用极速直通车算法，100% 避开解码挂起与死锁！")
-        # Gemini 优化：Mac下直接直通，免除解码死锁与性能损耗
+        # antigravity: Mac下直接直通，免除解码死锁与性能损耗
         return timeline
 
     try:
@@ -684,13 +684,13 @@ def extract_visual_dynamism_timeline(video_path: str, duration: float, target_se
                 last_sec = start_sec
                 curr_frame = start_frame + 1
                 
-                # Gemini 优化：引入相对计数与 cap.grab()，仅在采样点进行 cap.read() 解码，大幅提升长 GOP 顺读性能并修复绝对对齐漏检
+                # antigravity: 引入相对计数与 cap.grab()，仅在采样点进行 cap.read() 解码，大幅提升长 GOP 顺读性能并修复绝对对齐漏检
                 local_count = 0
                 # 局部极速顺读
                 while curr_frame <= end_frame and curr_frame < total_frames:
                     local_count += 1
                     if local_count % step != 0:
-                        # Gemini 优化：只抓取不解码，极速推进指针
+                        # antigravity: 只抓取不解码，极速推进指针
                         if not cap.grab():
                             break
                         curr_frame += 1
@@ -716,7 +716,7 @@ def extract_visual_dynamism_timeline(video_path: str, duration: float, target_se
                     prev_gray = gray
                     curr_frame += 1
                     
-                # Gemini 优化：补全当前片段的尾部，继承最后一个采样帧的分数
+                # antigravity: 补全当前片段的尾部，继承最后一个采样帧的分数
                 if last_sec < end_sec:
                     for s in range(last_sec, end_sec + 1):
                         if s < len(timeline):
