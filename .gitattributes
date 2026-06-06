@@ -1,0 +1,10 @@
+# 强制所有 Python 和 Markdown 文件使用 LF 换行符
+*.py text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.txt text eol=lf
+
+# 标记字体文件为二进制文件，防止换行符篡改损坏
+*.ttf binary
+*.ttc binary
+*.otf binary
