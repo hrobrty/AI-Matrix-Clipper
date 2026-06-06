@@ -30,7 +30,7 @@ load_dotenv()
 
 FONTS_DIR = Path(__file__).resolve().parent.parent / "fonts"
 
-# Gemini 优化：模块加载时一次性线程安全加载全局配置，消除多线程运行时检测竞态及并发锁定风险
+# antigravity: 模块加载时一次性线程安全加载全局配置，消除多线程运行时检测竞态及并发锁定风险
 _SUBTITLE_CONFIG = {}
 try:
     _SUBTITLE_CONFIG = json.loads((Path(__file__).resolve().parent.parent / "config.json").read_text(encoding="utf-8"))
@@ -49,20 +49,20 @@ SUBTITLE_FONT_EN = os.getenv("SUBTITLE_FONT_EN", "arial")
 CN_FONT_SIZE = int(os.getenv("SUBTITLE_CN_FONT_SIZE", "48"))
 EN_FONT_SIZE = int(os.getenv("SUBTITLE_EN_FONT_SIZE", "36"))
 
-# Gemini 修复：字幕每行字数改为动态计算，不再硬编码
+# antigravity: 字幕每行字数改为动态计算，不再硬编码
 # 兜底默认值（profile 中 max_chars 优先）
 MAX_CN_CHARS_PER_LINE = int(os.getenv("SUBTITLE_MAX_CN_CHARS", "20"))
 MAX_EN_CHARS_PER_LINE = int(os.getenv("SUBTITLE_MAX_EN_CHARS", "60"))
 
 def _calc_max_chars_by_fontsize(video_width: int, font_size: int, char_width_ratio: float = 1.0) -> int:
     """
-    Gemini 修复：根据视频宽度和字号动态计算单行最大字数，取消硬编码。
+    antigravity: 根据视频宽度和字号动态计算单行最大字数，取消硬编码。
     char_width_ratio: 中文=1.0（全角），英文约=0.55（半角）
     保留 10% 安全边距防止撑边。
     """
     if font_size <= 0:
         return MAX_CN_CHARS_PER_LINE
-    usable_width = video_width * 0.80  # Gemini 修复：留 10% 左右各边距，80% 宽度更自然
+    usable_width = video_width * 0.80  # antigravity: 留 10% 左右各边距，80% 宽度更自然
     return max(4, int(usable_width / (font_size * char_width_ratio)))
 
 # 字幕提前显示量(秒) — 基础值，实际根据前后句间隔动态调整
@@ -120,7 +120,10 @@ def _load_subtitle_profile(platform_name: str) -> dict:
         if config_path.exists():
             with open(config_path, "r") as f:
                 config = json.load(f)
+            # antigravity: 优先加载指定平台的配置，若不存在则回退读取 bilibili 配置作为通用默认值
             sp = config.get("subtitle_profiles", {}).get(platform_name, {})
+            if not sp:
+                sp = config.get("subtitle_profiles", {}).get("bilibili", {})
             if sp:
                 profile.update(sp)
     except Exception:
@@ -249,80 +252,57 @@ def _split_english_text_by_weights(english_text: str, weights: list) -> list:
     return split_texts
 
 
-# Gemini 修复：智能中文字幕折行——递归 jieba 语义切分，支持超长句多行，回退标点，兜底对半
+# antigravity: 纯标点呼吸间隔断行，去掉 jieba/物理对半，只在自然停顿点换行
+# antigravity: 加入了 jieba 词边界与物理对半做强折行兜底，防止无标点长句文字溢出屏幕
 def _break_cn_lines(text: str, max_chars: int) -> str:
     if not text or max_chars <= 0:
         return text
-
-    # 物理换行 -> ASS 换行
     text = text.replace("\n", "\\N")
-    # 已有 ASS 换行则直接返回
     if "\\N" in text:
         return text
 
     def _split_once(s: str) -> str:
-        s_len = len(s)
-        if s_len <= max_chars:
+        if len(s) <= max_chars:
             return s
-        mid = s_len // 2
-        margin = max(2, max_chars // 6)
-
-        # 1. jieba 词边界优先
-        try:
-            import jieba
-            words = list(jieba.cut(s))
-            best_idx = -1
-            min_diff = s_len
-            curr = 0
-            for w in words[:-1]:
-                curr += len(w)
-                if margin <= curr <= s_len - margin:
-                    diff = abs(curr - mid)
-                    if diff < min_diff:
-                        min_diff = diff
-                        best_idx = curr
-            if best_idx != -1:
-                return s[:best_idx] + "\\N" + s[best_idx:]
-        except Exception:
-            pass
-
-        # 2. 标点符号回退
         punc = "，。！？、；：,.!?;:"
-        best_punc = -1
-        best_pd = s_len
-        for i, ch in enumerate(s):
-            if ch in punc and margin <= i + 1 <= s_len - margin:
-                d = abs(i + 1 - mid)
-                if d < best_pd:
-                    best_pd = d
-                    best_punc = i + 1
-        if best_punc != -1:
-            return s[:best_punc] + "\\N" + s[best_punc:]
+        # 1. 优先在 [max_chars//3, max_chars] 范围内找最靠后的标点
+        best = -1
+        search_start = max(4, max_chars // 3)
+        search_end = min(len(s), max_chars)
+        for i in range(search_end - 1, search_start - 1, -1):
+            if s[i] in punc:
+                best = i + 1
+                break
+        
+        # 2. 如果没标点，用 jieba 分词寻找最靠近中点的词边界
+        if best == -1:
+            try:
+                import jieba
+                words = list(jieba.cut(s))
+                if len(words) > 1:
+                    mid = len(s) // 2
+                    min_diff = len(s)
+                    curr = 0
+                    for w in words[:-1]:
+                        curr += len(w)
+                        diff = abs(curr - mid)
+                        if diff < min_diff:
+                            min_diff = diff
+                            best = curr
+            except Exception:
+                pass
 
-        # 3. Gemini 修复：jieba 无约束兜底——去掉 margin 限制，找距中点最近的任意词边界
-        # 绝不切在词语中间，只有完全无法分词时才物理对半
-        try:
-            import jieba
-            words = list(jieba.cut(s))
-            if len(words) > 1:
-                best_idx = -1
-                min_diff = s_len
-                curr = 0
-                for w in words[:-1]:
-                    curr += len(w)
-                    diff = abs(curr - mid)
-                    if diff < min_diff:
-                        min_diff = diff
-                        best_idx = curr
-                if best_idx != -1:
-                    return s[:best_idx] + "\\N" + s[best_idx:]
-        except Exception:
-            pass
+        # 3. 最终物理对半折行兜底，绝不放任溢出
+        if best == -1 or best <= 0 or best >= len(s):
+            best = len(s) // 2
 
-        # 4. 最终兜底：实在分不了词才物理对半（极少触发）
-        return s[:mid] + "\\N" + s[mid:]
+        left = s[:best]
+        right = s[best:]
+        if len(right) <= max_chars:
+            return left + "\\N" + right
+        return left + "\\N" + _split_once(right)
 
-    # Gemini 修复：最多两行，只切一屢，不递归
+    # 最多折成两行，只切一刀
     return _split_once(text)
 
 
@@ -334,127 +314,116 @@ def _strip_animation_tags(tag_string: str) -> str:
     return s
 
 
-def _parse_time(t_str: str) -> float:
-    # Gemini 优化：解析 SRT 时间为秒数
-    t_str = t_str.strip().replace(",", ".")
-    parts = t_str.split(":")
-    if len(parts) == 3:
-        h, m, s = parts
-        return float(h) * 3600 + float(m) * 60 + float(s)
-    return 0.0
-
-
-def _parse_srt(srt_content: str) -> list[dict]:
-    # Gemini 优化：解析 SRT 格式字符串
-    entries = []
-    if not srt_content:
-        return entries
-    
-    # 统一换行符并分割块
-    content = srt_content.replace("\r\n", "\n").strip()
-    # 匹配 SRT 字幕块
-    pattern = r"(\d+)\s*\n(\d{2}:\d{2}:\d{2}[,.]\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}[,.]\d{3})\s*\n(.*?)(?=\n\s*\n|\n*\Z)"
-    matches = re.findall(pattern, content, re.DOTALL)
-    
-    for idx_str, start_str, end_str, text_str in matches:
-        try:
-            start_sec = _parse_time(start_str)
-            end_sec = _parse_time(end_str)
-            entries.append({
-                "index": int(idx_str),
-                "start": start_sec,
-                "end": end_sec,
-                "text": text_str.strip()
-            })
-        except Exception:
+# antigravity: 呼吸间隔切段——标点处拆分为独立 Dialogue，时间轴按字数比例估算
+# antigravity: 修复 len(split_pos) 限制，只要有至少 1 个标点（即3个节点）就允许拆分
+def _breath_split_entries(entries: list) -> list:
+    punc = "，。！？、；：,.!?;:"
+    result = []
+    for e in entries:
+        text = e["text"]
+        if not text:
+            result.append(e)
             continue
-            
-    return entries
+        dur = e["end"] - e["start"]
+        # 找所有标点位置
+        split_pos = [0]
+        for i, ch in enumerate(text):
+            if ch in punc and i > 0 and i < len(text) - 1:
+                split_pos.append(i + 1)
+        split_pos.append(len(text))
+        if len(split_pos) < 3:  # 只有开头+结尾 → 无标点，不切
+            result.append(e)
+            continue
+        total = len(text)
+        for j in range(len(split_pos) - 1):
+            sub = text[split_pos[j]:split_pos[j+1]].strip()
+            if not sub:
+                continue
+            ratio_start = split_pos[j] / total
+            ratio_end = split_pos[j+1] / total
+            result.append({
+                **{k: v for k, v in e.items() if k not in ("start", "end", "text")},
+                "start": e["start"] + ratio_start * dur,
+                "end": e["start"] + ratio_end * dur,
+                "text": sub,
+            })
+    return result
 
 
+
+
+
+# antigravity: 恢复原始连续插值逻辑，避免 3 段离散阶梯导致中速语速下 lead 跳变
 def _compute_dynamic_lead(prev_gap: float) -> float:
-    # Gemini 优化：根据前一句字幕与当前句的间隔动态计算 lead 时间，防止重叠
-    if prev_gap >= 0.5:
-        return 0.3
-    elif prev_gap >= 0.2:
-        return 0.1
+    """根据与前一句的间隔动态计算字幕提前量（连续插值）"""
+    if prev_gap >= 1.5:
+        return SUBTITLE_LEAD_MAX
+    elif prev_gap <= 0.3:
+        return SUBTITLE_LEAD_MIN
     else:
-        return 0.0
+        ratio = (prev_gap - 0.3) / (1.5 - 0.3)
+        return SUBTITLE_LEAD_MIN + ratio * (SUBTITLE_LEAD_MAX - SUBTITLE_LEAD_MIN)
 
 
+# antigravity: 签名为直接参数而非 dict，video_width/height 由 ffprobe 检测后传入，不再按平台硬编码 1920x1080
 def generate_ass(
-    srt_content,
-    *args,
-    **kwargs
+    words_data,
+    full_segments,
+    seg_start: float,
+    seg_end: float,
+    mode: str = "zh",
+    platform_name: str = "bilibili",
+    video_width: int = 1920,
+    video_height: int = 1080,
+    subtitle_en: str = "",
+    emotions: dict = None,
+    orig_start: float = None,
+    orig_end: float = None,
+    is_hook: bool = False,
 ) -> str:
     """
-    生成 ASS 字幕 file 内容。
-    【Gemini 自适应重载】：智能兼容 (words_data, segments, start, end) 旧签名 与 (srt_content, start, end) 新签名，
-    解决 Python 解释器在形参绑定时可能出现的 TypeError: got multiple values for argument 'mode' 报错。
+    生成 ASS 字幕文件内容。
+    数据源：full_segments（Whisper 句级时间戳 + 情绪/高能打标）+ Stage 3 英文翻译。
     """
-    # ── 1. Gemini 动态参数分发解包 ──
-    if isinstance(srt_content, list):
-        # 旧版签名调用：generate_ass(words_data, full_segments, seg_start, seg_end, mode=..., platform_name=...)
-        # srt_content 其实是 words_data
-        full_segments = args[0] if len(args) > 0 else []
-        seg_start = args[1] if len(args) > 1 else 0.0
-        seg_end = args[2] if len(args) > 2 else 0.0
-    else:
-        # 新版签名调用：generate_ass(srt_content, seg_start, seg_end, mode=..., platform_name=...)
-        # srt_content 确实是 srt_content (str)
-        seg_start = args[0] if len(args) > 0 else 0.0
-        seg_end = args[1] if len(args) > 1 else 0.0
-        full_segments = []
-
-    # 提取其余的关键字或默认参数
-    mode = kwargs.get("mode", "zh")
-    platform_name = kwargs.get("platform_name", "bilibili")
-    video_width = kwargs.get("video_width", 1920)
-    video_height = kwargs.get("video_height", 1080)
-    subtitle_en = kwargs.get("subtitle_en", "")
-    emotions = kwargs.get("emotions", None)
-
     profile = _load_subtitle_profile(platform_name)
     if mode == "off":
         mode = profile.get("mode", mode)
     if mode == "off":
         return ""
 
-    # ── 2. 自适应获取 clip_entries 条目 ──
-    clip_entries = []
-    if isinstance(srt_content, list):
-        # 旧版基于 full_segments 过滤并直接提取中文字幕、情绪与英文
-        raw_entries = [e for e in full_segments
-                       if e["end"] > seg_start + 0.05 and e["start"] < seg_end - 0.05]
-        for i, e in enumerate(raw_entries):
-            # 转相对时间
-            start_rel = max(0, e["start"] - seg_start)
-            end_rel = min(seg_end - seg_start, e["end"] - seg_start)
-            clip_entries.append({
-                "index": i + 1,
-                "start": start_rel,
-                "end": end_rel,
-                "text": e.get("text", "").strip(),
-                "emotion": e.get("emotion", "neutral"),
-                "highlight": e.get("highlight", False),
-                "subtitle_en": e.get("subtitle_en", ""),
-            })
-    else:
-        # 新版基于 SRT 解析
-        all_entries = _parse_srt(srt_content)
-        if not all_entries:
-            return ""
-        raw_entries = [e for e in all_entries
-                       if e["end"] > seg_start + 0.05 and e["start"] < seg_end - 0.05]
-        for e in raw_entries:
-            e["start"] = max(0, e["start"] - seg_start)
-            e["end"] = min(seg_end - seg_start, e["end"] - seg_start)
-            clip_entries.append(e)
-
-    if not clip_entries:
+    # ── 1. 从 full_segments 过滤切片时间窗内的条目 ──
+    # 使用原始未被吸附外扩的时间窗口过滤，确保 index 与大模型翻译端 100% 保持一致
+    filter_start = orig_start if orig_start is not None else seg_start
+    filter_end = orig_end if orig_end is not None else seg_end
+    raw_entries = [e for e in full_segments
+                   if e["end"] > filter_start + 0.05 and e["start"] < filter_end - 0.05]
+    if not raw_entries:
         return ""
 
-    # ── 3. 动态计算字幕节奏（Lead 与最短显示时长） ──
+    clip_entries = []
+    for i, e in enumerate(raw_entries):
+        start_rel = max(0, e["start"] - seg_start)
+        end_rel = min(seg_end - seg_start, e["end"] - seg_start)
+        
+        # 匹配大模型端算出来的情绪和金句高亮
+        emotion = e.get("emotion", "neutral")
+        highlight = e.get("highlight", False)
+        if emotions:
+            key = f"{e['start']:.2f}_{e['end']:.2f}"
+            if key in emotions:
+                emotion = emotions[key].get("emotion", emotion)
+                highlight = emotions[key].get("highlight", highlight)
+
+        clip_entries.append({
+            "index": i + 1,
+            "start": start_rel,
+            "end": end_rel,
+            "text": e.get("text", "").strip(),
+            "emotion": emotion,
+            "highlight": highlight,
+        })
+
+    # ── 2. 动态字幕节奏：根据间隔计算每行的 lead ──
     for i, e in enumerate(clip_entries):
         prev_gap = clip_entries[i]["start"] - clip_entries[i - 1]["end"] if i > 0 else 5.0
         e["lead"] = _compute_dynamic_lead(prev_gap)
@@ -462,7 +431,7 @@ def generate_ass(
         if raw_dur < MIN_DISPLAY_DURATION:
             e["end"] = e["start"] + MIN_DISPLAY_DURATION
 
-    # ── 4. 时间轴非交叠修正 ──
+    # ── 3. 时间轴非交叠修正 ──
     for i in range(len(clip_entries) - 1):
         curr = clip_entries[i]
         nxt = clip_entries[i + 1]
@@ -472,79 +441,31 @@ def generate_ass(
             if curr["end"] < curr["start"] + 0.1:
                 curr["end"] = curr["start"] + 0.1
 
-    # ── 5. 情绪与高能匹配（针对新版 SRT 解析的 entries，旧版已自带） ──
-    if not isinstance(srt_content, list):
-        if emotions:
-            for e in clip_entries:
-                abs_start = e["start"] + seg_start
-                abs_end = e["end"] + seg_start
-                best_emo = "neutral"
-                best_highlight = False
-                for emo_key, emo_data in emotions.items():
-                    parts = emo_key.split("_")
-                    if len(parts) != 2:
-                        continue
-                    emo_s, emo_e = float(parts[0]), float(parts[1])
-                    if emo_s < abs_end and emo_e > abs_start:
-                        best_emo = emo_data.get("emotion", "neutral")
-                        best_highlight = best_highlight or emo_data.get("highlight", False)
-                e["emotion"] = best_emo
-                e["highlight"] = best_highlight
-        else:
-            for e in clip_entries:
-                e["emotion"] = "neutral"
-                e["highlight"] = False
-
-    # ── 6. 英文翻译拆分 ──
+    # antigravity: LLM 输出带 [N] 前缀，按索引精确映射，不依赖 count 匹配，避免英文错行
+    # ── 4. 英文翻译：解析 LLM 输出的 [N] 前缀，按索引精确映射 ──
     en_lines = []
-    # 优先使用旧版 full_segments 中每一句自带的英文翻译（最精准，没有错位风险）
-    has_segment_en = any(e.get("subtitle_en") for e in clip_entries)
-    if mode in ("en", "bilingual", "dual") and (subtitle_en or has_segment_en):
-        if has_segment_en:
-            # Gemini 修复：英文字幕 1:1 对应每条中文字幕，使用相同时间戳逐句显示，废弃 group_size 分组
-            for e in clip_entries:
-                raw_en = e.get("subtitle_en", "").strip()
-                if not raw_en:
-                    continue
-                # 剥离 LLM 产生的 [1], 1., 1: 等序号前缀
-                clean_en = re.sub(r"^([\[\(]?\d+[\]\):]?\.?\s*)+", "", raw_en)
-                if clean_en:
-                    en_lines.append({
-                        "start": e["start"],
-                        "end": e["end"],
-                        "text": clean_en,
-                    })
-        else:
-            # clip 级别的整段英文翻译（subtitle_en 是一整段，用 \N 分隔各句）
-            # Gemini 修复：兼容 LLM 输出的 \N / \n 两种分隔符，以及字面量 "\\N"
-            en_splits = re.split(r"\\N|\\n|\n", subtitle_en)
-            # 剥离 LLM 产生的各种序号前缀：[1] / (1) / 1. / 1: 等，以及可能的引号
-            en_splits = [
-                re.sub(r"^[\s\"']*([\[\(]?\d+[\]\)\.:,]?\s*)+", "", s).strip()
-                for s in en_splits if s.strip()
-            ]
-            # 过滤掉剥离后变成空串的条目
-            en_splits = [s for s in en_splits if s]
-            if len(en_splits) == len(clip_entries):
-                # Gemini 修复：1:1 对应中文字幕时间戳，逐句显示
-                for i, en_text in enumerate(en_splits):
-                    e = clip_entries[i]
-                    en_lines.append({
-                        "start": e["start"],
-                        "end": e["end"],
-                        "text": en_text,
-                    })
-            else:
-                # 数量不匹配时按时长等分兜底
-                seg_start_rel = clip_entries[0]["start"]
-                seg_end_rel = clip_entries[-1]["end"]
-                chunk_dur = (seg_end_rel - seg_start_rel) / max(len(en_splits), 1)
-                for i, en_text in enumerate(en_splits):
-                    en_lines.append({
-                        "start": seg_start_rel + chunk_dur * i,
-                        "end": min(seg_end_rel, seg_start_rel + chunk_dur * (i + 1)),
-                        "text": en_text,
-                    })
+    if mode in ("en", "bilingual", "dual") and subtitle_en:
+        en_map = {}
+        for m in re.finditer(r"\[(\d+)\]\s*(.+?)(?=\[\d+\]|\Z)", subtitle_en, re.DOTALL):
+            idx = int(m.group(1))
+            text = m.group(2).strip()
+            text = re.sub(r"\\[Nn]$", "", text).strip()
+            if text:
+                en_map[idx] = text
+
+        for e in clip_entries:
+            en_idx = e["index"]
+            if en_idx in en_map:
+                en_lines.append({
+                    "start": e["start"],
+                    "end": e["end"],
+                    "text": en_map[en_idx],
+                })
+
+    # antigravity: 呼吸间隔切段开关——标点处拆分独立 Dialogue，时间按字数比例估算，中文独享
+    # antigravity: 仅在纯中文模式（zh）下进行物理拆句，避免双语模式下中英文时序脱节
+    if _SUBTITLE_CONFIG.get("subtitle_breath_split", False) and mode == "zh":
+        clip_entries = _breath_split_entries(clip_entries)
 
     if mode == "en":
         clip_entries = []
@@ -553,17 +474,33 @@ def generate_ass(
     cn_font_name = profile.get("font_cn", SUBTITLE_FONT_CN)
     en_font_name = profile.get("font_en", SUBTITLE_FONT_EN)
     scale = PLATFORM_FONT_SCALE.get(platform_name, 1.0)
-    cn_size = int(profile.get("cn_size", CN_FONT_SIZE) * scale)
-    en_size = int(profile.get("en_size", EN_FONT_SIZE) * scale)
-    en_margin_v = profile.get("margin_bottom", 80 if platform_name == "bilibili" else 120)
-    cn_margin_v = en_margin_v + en_size + 10
+    
+    # antigravity: 还原 ASS 虚拟画布大小与视频物理分辨率一致，使配置字号直接对应物理像素值，不再写死 1080，
+    # 这样在相同的字号配置下，横屏与竖屏中字体的物理像素大小恒定一致，避免横屏字体物理尺寸反而比竖屏小的反逻辑现象。
+    canvas_height = video_height
+    canvas_width = video_width
+    is_vertical = video_height > video_width
+    
+    # 基准字号：直接取用户配置的字号，加平台比例微调即可，绝不进行主观分辨率拉伸，也不锁死 120/80 的上限
+    cn_size_base = profile.get("cn_size", CN_FONT_SIZE)
+    cn_size = int(cn_size_base * scale)
+    cn_size = max(12, cn_size)  # 仅设底限，不设上限
+
+    en_size_base = profile.get("en_size", EN_FONT_SIZE)
+    en_size = int(en_size_base * scale)
+    en_size = max(10, en_size)  # 仅设底限，不设上限
+
+    # 距底边边距自适应映射（在实际视频画布分辨率内计算）
+    margin_bottom_base = profile.get("margin_bottom", 80 if platform_name == "bilibili" else 120)
+    en_margin_v = int(margin_bottom_base * scale)
+    cn_margin_v = en_margin_v + en_size + int(10 * scale)
 
     ass_lines = [
         "[Script Info]",
         "Title: AI Generated Subtitles",
         "ScriptType: v4.00+",
-        f"PlayResX: {video_width}",
-        f"PlayResY: {video_height}",
+        f"PlayResX: {canvas_width}",
+        f"PlayResY: {canvas_height}",
         "WrapStyle: 2",
         "",
         "[V4+ Styles]",
@@ -596,14 +533,13 @@ def generate_ass(
     ass_lines.extend(["", "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"])
 
-    _cx = video_width // 2
-    _bottom_cn_y = video_height - cn_margin_v
-    _bottom_en_y = video_height - en_margin_v
+    _cx = canvas_width // 2
+    _bottom_cn_y = canvas_height - cn_margin_v
+    _bottom_en_y = canvas_height - en_margin_v
 
-    # Gemini 修复：根据字号和视频宽度动态计算每行最大字数，消除硬编码
-    dyn_max_chars_cn = _calc_max_chars_by_fontsize(video_width, cn_size, char_width_ratio=1.0)
-    _base_max_chars = profile.get("max_chars", dyn_max_chars_cn) or dyn_max_chars_cn
-    _base_max_chars = min(_base_max_chars, dyn_max_chars_cn)
+    # 屏幕尺寸完全根据字体大小，动态计算最大多少字换行
+    fill_ratio = 0.90 if is_vertical else 0.80
+    _base_max_chars = max(4, int(canvas_width * fill_ratio / cn_size))
 
     for i, e in enumerate(clip_entries):
         ideal_start = e["start"] - e["lead"]
@@ -633,10 +569,10 @@ def generate_ass(
             hl_cfg = EMOTION_PROFILES.get(hl_style_name, EMOTION_PROFILES["highlight"])
             hl_y = _bottom_cn_y - hl_cfg[1]
             hl_tag = hl_cfg[4] if _animations_enabled else _strip_animation_tags(hl_cfg[4])
-            # Gemini 修复：情绪字号放大后用实际字号重新计算折行阈值，防止溢出屏幕
+            # antigravity: 情绪字号放大后用实际字号重新计算折行阈值，防止溢出屏幕
             scale_factor = hl_cfg[0]
             emo_font_size = int(cn_size * scale_factor)
-            effective_max_chars = max(4, _calc_max_chars_by_fontsize(video_width, emo_font_size, 1.0))
+            effective_max_chars = max(4, int(canvas_width * fill_ratio / emo_font_size))
             hl_text = _break_cn_lines(text, effective_max_chars)
             ass_lines.append(
                 f"Dialogue: 0,{start_ass},{end_ass},{hl_style},,0,0,0,,{{\\pos({_cx},{hl_y})}}{hl_tag}{hl_text}"
