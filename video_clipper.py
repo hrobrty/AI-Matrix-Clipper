@@ -276,29 +276,7 @@ def build_llm_transcript(segments: list[dict], include_meta: bool = True) -> str
     return "\n".join(lines)
 
 
-def generate_srt(segments: list[dict]) -> str:
-    """从纠错后的 segments 生成纯字幕 SRT 文件（无标签，仅时间戳+文本）。
-    句级时间戳基于 Whisper 自然停顿，后续字幕断句、换行、翻译、烧录均以此为准。
-    """
-    lines = []
-    for i, seg in enumerate(segments):
-        start_s = seg["start"]
-        end_s = seg["end"]
-        text = seg.get("text", "").strip()
-        if not text:
-            continue
 
-        def _to_srt_time(t: float) -> str:
-            h = int(t // 3600)
-            m = int((t % 3600) // 60)
-            s = t % 60
-            return f"{h:02d}:{m:02d}:{s:06.3f}".replace(".", ",")
-
-        lines.append(str(i + 1))
-        lines.append(f"{_to_srt_time(start_s)} --> {_to_srt_time(end_s)}")
-        lines.append(text)
-        lines.append("")
-    return "\n".join(lines)
 
 
 def analyze_with_llm(platform_name: str, genre: str, transcript: str, segments: list[dict], video_name: str, energy_str: str, pause_str: str, speed_str: str, video_path: str = None) -> dict:
@@ -670,11 +648,6 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
         # 保存可读转录文本
         with open(out_dir / "transcript.txt", "w", encoding="utf-8") as f:
             f.write(build_transcript_text(segments))
-        # 生成纯字幕 SRT（纠错后文本 + 句级时间戳，后续字幕烧录/翻译的数据源）
-        srt_content = generate_srt(segments)
-        with open(out_dir / "subtitles.srt", "w", encoding="utf-8") as f:
-            f.write(srt_content)
-        log(f"📝 [字幕SRT] 已生成 {len(segments)} 条字幕 → subtitles.srt", "ok")
 
         # ──────────────────────────────────────────────────
         # 跨平台公共计算层：提升到循环外避免重复开销
@@ -800,9 +773,16 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
             quality_segs = [s for s in seg_list if s.get(
                 "hook", {}).get("score", 0) >= 8]
 
-            if is_test_3:
-                quality_segs = quality_segs[:3]
-                log(f"⚠️ [测试模式] 已强制裁剪为仅输出前 {len(quality_segs)} 个切片。", "warn")
+            # 修复：兼容 bool 和 int 类型的限制，允许传入具体的数字限制压制数量
+            limit_val = 0
+            if isinstance(is_test_3, bool):
+                limit_val = 3 if is_test_3 else 0
+            elif isinstance(is_test_3, (int, float)):
+                limit_val = int(is_test_3)
+
+            if limit_val > 0 and len(quality_segs) > limit_val:
+                quality_segs = quality_segs[:limit_val]
+                log(f"⚠️ [测试模式] 已根据限制参数强制裁剪，仅输出前 {limit_val} 个切片。", "warn")
 
             g = analysis.get("genre", "academic")
             _ensure_segment_tags(quality_segs, g)
@@ -847,6 +827,11 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
                 hook = seg["hook"]
                 fname = f"{clip_num:02d}_{sanitize(title)}.mp4"
 
+                # antigravity: 自动从 segments 中根据 Hook 时间轴拼装出 Hook 的完整文本内容并实时输出
+                hook_texts = [s["text"].strip() for s in segments if s["end"] > hook["start"] + 0.05 and s["start"] < hook["end"] - 0.05]
+                hook_full_text = "".join(hook_texts) if hook_texts else "（未匹配到字幕）"
+                log(f"  🎬 [{clip_num:02d}] 【{title}】 选定 Hook 片头: {hook_full_text}")
+
                 metadata_segments.append({
                     "clip_num": clip_num,
                     "title": title,
@@ -890,6 +875,8 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
                 titles_lines.append(
                     f"{clip_num:02d}. 【{title}】\n    文件：{fname}")
                 titles_lines.append(
+                    f"    黄金 Hook 片头 ({hook['start']:.1f}s - {hook['end']:.1f}s)：{hook_full_text}")
+                titles_lines.append(
                     f"    摘要：{seg.get('summary', '')}{timestamps_desc}")
                 if 'tags' in seg and seg['tags']:
                     titles_lines.append(f"    标签：{', '.join(seg['tags'])}")
@@ -921,9 +908,9 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
                     "video_path": str(video_path.absolute()),
                     "platform_name": platform_name,
                     "words_data": words_data,
-                    "srt_content": srt_content,
                     "seg_emotions": seg_emotions,
                     "segments": metadata_segments,
+                    # antigravity: full_segments 替代原 SRT 文件，作为字幕渲染的时间戳唯一数据源
                     "full_segments": analysis.get("cleaned_segments", segments)
                 }, f, ensure_ascii=False, indent=2)
 
@@ -1021,7 +1008,25 @@ def main():
         or os.environ.get("ONLY_TXT_METADATA", "").lower() in ("true", "1", "yes")
         or ONLY_TXT_METADATA
     )
-    is_test_3 = "--test-3" in sys.argv
+    # antigravity: 动态匹配 --test N 或 --test-N 命令行标记以控制测试切片输出数量，默认 3
+    test_limit = 0
+    if "--test" in sys.argv:
+        idx = sys.argv.index("--test")
+        test_limit = 3  # 默认值
+        if idx + 1 < len(sys.argv):
+            try:
+                test_limit = int(sys.argv[idx + 1])
+            except ValueError:
+                pass
+    else:
+        for arg in sys.argv:
+            if arg.startswith("--test-"):
+                try:
+                    test_limit = int(arg.split("-")[-1])
+                except ValueError:
+                    pass
+                break
+    is_test_3 = test_limit if test_limit > 0 else False
 
     # ── 运营等级 CLI 切换：--tier 1|2|3 ──
     for i, a in enumerate(sys.argv):
@@ -1033,9 +1038,31 @@ def main():
         print("[开源版] --tier 仅支持 1（基础版）。Tier 2/3 需 OmniMatrix-Pro 完整版。")
         sys.exit(1)
 
-    # 过滤掉命令行标记，避免污染视频路径解析
-    args_filtered = [a for a in sys.argv[1:] if a not in (
-        "--debug", "--only-txt", "--test-3")]
+    # antigravity: 过滤掉命令行标记，避免污染视频路径解析并过滤 --test 后紧跟的数字参数
+    args_filtered = []
+    sys_args_1 = sys.argv[1:]
+    idx = 0
+    while idx < len(sys_args_1):
+        a = sys_args_1[idx]
+        if a in ("--debug", "--only-txt"):
+            idx += 1
+            continue
+        if a.startswith("--test-"):
+            idx += 1
+            continue
+        if a == "--test":
+            if idx + 1 < len(sys_args_1):
+                try:
+                    int(sys_args_1[idx + 1])
+                    idx += 2  # 过滤 --test N 中的 N
+                except ValueError:
+                    idx += 1
+            else:
+                idx += 1
+            continue
+        args_filtered.append(a)
+        idx += 1
+
     # 同时过滤 --tier N
     tier_idx = next((i for i, a in enumerate(args_filtered) if a == "--tier"), -1)
     if tier_idx >= 0:

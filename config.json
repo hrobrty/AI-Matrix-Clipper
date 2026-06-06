@@ -27,6 +27,9 @@
     "enable_asr_auto_correct": "字幕自动纠错 — LLM修正Whisper错别字后再烧录，增加少量token消耗但大幅提升字幕质量",
     "only_txt_metadata": "纯文本模式 — true=只生成JSON元数据（标题/封面语/标签），不实际切割渲染视频",
     "subtitle_emotion_color": "情绪彩色字幕 — 每行字幕按语气自动匹配情绪颜色（关键字规则判定，零额外成本）",
+    "subtitle_animations": "动画特效字幕 — 情绪/金句字幕生成酷炫的弹出、缩放或淡入淡出动画特效开关",
+    "subtitle_breath_split": "呼吸间隔切段 — 自动检测中文字幕中的标点，将其切分为独立的多段小字幕依次呈现（仅纯中文字幕模式生效）",
+    "simplify_chinese": "繁体转简体开关 — 自动将繁体中文字幕转换为简体中文",
     "video_encoder": "视频编码器 — libx264(兼容性最好)/libx265(体积更小)/h264_videotoolbox(Mac硬件加速)"
   },
   "cache_expiration_days": 14,
@@ -35,6 +38,7 @@
   "enable_asr_auto_correct": true,
   "subtitle_emotion_color": true,
   "subtitle_animations": true,
+  "subtitle_breath_split": true,
   "simplify_chinese": true,
   "only_txt_metadata": false,
   "video_encoder": "libx264",
@@ -85,10 +89,10 @@
       "mode": "bilingual",
       "font_cn": "heiti",
       "font_en": "arial",
-      "cn_size": 50,
-      "en_size": 30,
+      "cn_size": 80,
+      "en_size": 50,
       "max_chars": 18,
-      "margin_bottom": 100,
+      "margin_bottom": 200,
       "outline": 2.0
     }
   },
