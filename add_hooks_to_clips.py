@@ -85,7 +85,23 @@ def get_video_bitrate(video_path: str) -> str:
     except Exception:
         return "5M"
 
-def cut_segment(platform_name: str, video_path: str, start: float, end: float, out_path: str, words_data: list = None, mutes: list = None, is_hook: bool = False, full_segments: list = None, v_duration: float = 0.0, bitrate: str = "5M", subtitle_en: str = ""):
+def get_video_dimensions(video_path: str) -> tuple:
+    """antigravity: 使用 ffprobe 获取视频的物理分辨率，默认返回 1920, 1080"""
+    import subprocess
+    import json
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", "-select_streams", "v:0", str(video_path)],
+            capture_output=True, text=True
+        )
+        info = json.loads(r.stdout)
+        width = int(info["streams"][0]["width"])
+        height = int(info["streams"][0]["height"])
+        return width, height
+    except Exception:
+        return 1920, 1080
+
+def cut_segment(platform_name: str, video_path: str, start: float, end: float, out_path: str, words_data: list = None, mutes: list = None, is_hook: bool = False, full_segments: list = None, v_duration: float = 0.0, bitrate: str = "5M", subtitle_en: str = "", emotions: dict = None):
     """
     自适应物理切割、词级时间戳吸附与防封重度音频混淆压制引擎
     """
@@ -117,8 +133,12 @@ def cut_segment(platform_name: str, video_path: str, start: float, end: float, o
     if subtitle_mode != "off" and full_segments:
         try:
             from rendering.subtitle_renderer import generate_ass
-            # Gemini 修复：将从 JSON 解包的英文字幕 subtitle_en 透传给 generate_ass，打通英文字幕的压制与烧录流程
-            ass_content = generate_ass(words_data, full_segments, safe_start, safe_end, mode=subtitle_mode, platform_name=platform_name, subtitle_en=subtitle_en)
+            # antigravity: 将从 JSON 解包的英文字幕 subtitle_en 透传给 generate_ass，打通英文字幕的压制与烧录流程
+            vw, vh = get_video_dimensions(video_path)
+            if platform_name == "douyin":
+                vw, vh = 1080, 1920
+            # antigravity: 透传 emotions 情绪金句和 is_hook 状态以防排版拉伸和错位
+            ass_content = generate_ass(words_data, full_segments, safe_start, safe_end, mode=subtitle_mode, platform_name=platform_name, subtitle_en=subtitle_en, video_width=vw, video_height=vh, orig_start=start, orig_end=end, emotions=emotions, is_hook=is_hook)
             if ass_content:
                 import tempfile
                 with tempfile.NamedTemporaryFile(mode="w", suffix=".ass", delete=False, encoding="utf-8") as f:
@@ -171,7 +191,7 @@ def cut_segment(platform_name: str, video_path: str, start: float, end: float, o
     
     # ── 声学迷彩 ASR 干扰与变速 ──
     speed_filter = f"atempo={cfg['speed_rate']}" if ENABLE_ANTI_BAN else ""
-    af_str = ""  # Gemini 修复：初始化 af_str 防止消音 if 分支下报 UnboundLocalError 错误
+    af_str = ""  # antigravity: 初始化 af_str 防止消音 if 分支下报 UnboundLocalError 错误
 
     # ── 区分绝对静音与违禁词消音 ──
     silence_intervals = []
@@ -303,9 +323,10 @@ def cut_segment(platform_name: str, video_path: str, start: float, end: float, o
             except Exception:
                 pass
 
-def concat_clips(platform_name: str, clip_paths: list[str], out_path: str, bitrate: str = "5M"):
+def concat_clips(platform_name: str, clip_paths: list[str], out_path: str, bitrate: str = "5M", transition_type: str = "fade"):
     """
-    零接缝拼接核心，使用 filter_complex 物理重编码合并，防卡顿与接缝黑屏
+    零接缝拼接核心，使用 filter_complex 物理重编码合并，防卡顿与接缝黑屏。
+    如果只有 2 段视频（即 Hook + 正片，无过场动画），自动应用自适应 Xfade 转场效果。
     """
     probe_cmd = ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0", str(clip_paths[0])]
     try:
@@ -314,54 +335,80 @@ def concat_clips(platform_name: str, clip_paths: list[str], out_path: str, bitra
     except Exception:
         target_w, target_h = ("1080", "1920") if platform_name == "douyin" else ("1920", "1080")
 
-    cmd = ["ffmpeg", "-y"]
-    filter_complex = ""
-    for i, p in enumerate(clip_paths):
-        cmd.extend(["-i", str(p)])
-        v_prep = f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p"
-        filter_complex += f"[{i}:v:0]{v_prep}[v{i}]; "
-        filter_complex += f"[{i}:a:0]aresample=48000[a{i}]; "
-    
-    for i in range(len(clip_paths)):
-        filter_complex += f"[v{i}][a{i}]"
-    filter_complex += f"concat=n={len(clip_paths)}:v=1:a=1[outv][outa]"
-    
-    cmd.extend([
-        "-filter_complex", filter_complex, "-map", "[outv]", "-map", "[outa]",
-        "-c:v", V_ENCODER, "-b:v", bitrate, "-profile:v", "high",
-        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"
-    ])
-    if V_ENCODER == "libx264": cmd.extend(["-preset", "fast"])
-        
-    cmd.append(out_path)
-    try:
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True)
-    except subprocess.CalledProcessError as e:
-        if V_ENCODER == "h264_videotoolbox":
-            print(f"  ⚠️ [自动降级] VideoToolbox 硬件拼接会话失败（可能遭遇并发冲突），正在尝试降级为 CPU libx264 软件编码重新拼接...")
-            fallback_cmd = []
-            for arg in cmd:
-                if arg == "h264_videotoolbox":
-                    fallback_cmd.append("libx264")
-                elif arg == bitrate:
-                    fallback_bitrate = "5M" if bitrate.endswith("M") and float(bitrate[:-1]) > 5.0 else bitrate
-                    fallback_cmd.append(fallback_bitrate)
-                else:
-                    fallback_cmd.append(arg)
-            fallback_cmd.extend(["-preset", "fast"])
-            try:
-                subprocess.run(fallback_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True)
-                print(f"  ✅ [降级成功] 成功使用 libx264 软件编码完成拼接！")
-                return
-            except Exception as fe:
-                print(f"  ❌ [降级失败] 软件编码拼接亦失败: {fe}")
-                
-        print(f"❌ ffmpeg 物理拼接执行失败！")
-        print(f"命令: {' '.join(cmd)}")
-        print(f"错误输出: {e.stderr.decode('utf-8', errors='ignore')}")
-        raise e
+    # 检测是否符合 xfade 转场条件（只有 Hook 与正片 2 段视频）
+    use_xfade = False
+    d1 = 0.0
+    chosen_transition = transition_type
+    if len(clip_paths) == 2:
+        try:
+            dur_cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(clip_paths[0])]
+            d1 = float(subprocess.check_output(dur_cmd).decode().strip())
+            if d1 > 0.4:
+                use_xfade = True
+        except Exception:
+            pass
 
-def process_single_segment(seg: dict, platform_name: str, video_path: str, words_data: list, full_segments: list, platform_dir: Path, v_duration: float = 0.0, transition_files: list = None, bitrate: str = "5M"):
+    def _build_cmd(with_xfade: bool, encoder: str, stream_bitrate: str) -> list:
+        cmd = ["ffmpeg", "-y"]
+        filter_complex = ""
+        for idx, p in enumerate(clip_paths):
+            cmd.extend(["-i", str(p)])
+            v_prep = f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p"
+            filter_complex += f"[{idx}:v:0]{v_prep}[v{idx}]; "
+            filter_complex += f"[{idx}:a:0]aresample=48000[a{idx}]; "
+        
+        if with_xfade:
+            # antigravity: 对无过渡动画素材的两段视频，应用随机的 xfade 交叉渐变滤镜与 acrossfade 音频过渡
+            transition_duration = 0.3
+            offset = max(0.1, d1 - transition_duration)
+            filter_complex += f"[v0][v1]xfade=transition={chosen_transition}:duration={transition_duration}:offset={offset}[outv]; "
+            filter_complex += f"[a0][a1]acrossfade=d={transition_duration}[outa]"
+        else:
+            for idx in range(len(clip_paths)):
+                filter_complex += f"[v{idx}][a{idx}]"
+            filter_complex += f"concat=n={len(clip_paths)}:v=1:a=1[outv][outa]"
+        
+        cmd.extend([
+            "-filter_complex", filter_complex, "-map", "[outv]", "-map", "[outa]",
+            "-c:v", encoder, "-b:v", stream_bitrate, "-profile:v", "high",
+            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"
+        ])
+        if encoder == "libx264": cmd.extend(["-preset", "fast"])
+        cmd.append(out_path)
+        return cmd
+
+    # 1. 尝试使用 xfade 拼接（若符合条件）
+    success = False
+    if use_xfade:
+        print(f"  ✨ [{platform_name}] 注入轻量随机转场: 【{chosen_transition}】(零素材无缝过渡)")
+        cmd = _build_cmd(with_xfade=True, encoder=V_ENCODER, stream_bitrate=bitrate)
+        try:
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True)
+            success = True
+        except Exception as e:
+            print(f"  ⚠️ [转场拼接失败] xfade 渲染失败 (报错: {e})，自动退避为普通 concat 拼接...")
+
+    # 2. 降级使用普通拼接
+    if not success:
+        cmd = _build_cmd(with_xfade=False, encoder=V_ENCODER, stream_bitrate=bitrate)
+        try:
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True)
+            success = True
+        except subprocess.CalledProcessError as e:
+            # 3. 硬件编码器失败降级到 libx264
+            if V_ENCODER == "h264_videotoolbox":
+                print(f"  ⚠️ [自动降级] VideoToolbox 硬件拼接会话失败，正在尝试降级为 CPU libx264 重新拼接...")
+                fallback_cmd = _build_cmd(with_xfade=False, encoder="libx264", stream_bitrate="5M")
+                try:
+                    subprocess.run(fallback_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True)
+                    print(f"  ✅ [降级成功] 成功使用 libx264 软件编码完成拼接！")
+                    return
+                except Exception as fe:
+                    print(f"  ❌ [降级失败] 软件编码拼接亦失败: {fe}")
+            print(f"❌ ffmpeg 物理拼接执行失败！")
+            raise e
+
+def process_single_segment(seg: dict, platform_name: str, video_path: str, words_data: list, full_segments: list, platform_dir: Path, v_duration: float = 0.0, transition_files: list = None, bitrate: str = "5M", seg_emotions: dict = None):
     clip_num = seg["clip_num"]
     title = seg["title"]
     start = seg["start"]
@@ -369,7 +416,7 @@ def process_single_segment(seg: dict, platform_name: str, video_path: str, words
     hook_start = seg["hook_start"]
     hook_end = seg["hook_end"]
     banned_words = list(seg.get("banned_words", []))
-    subtitle_en = seg.get("subtitle_en", "")  # Gemini 修复：从元数据中解包出英文字幕段落并传递给 cut_segment 压制
+    subtitle_en = seg.get("subtitle_en", "")  # antigravity: 从元数据中解包出英文字幕段落并传递给 cut_segment 压制
     try:
         registry_file = Path(__file__).resolve().parent / "data" / "banned_words_registry.json"
         if registry_file.exists():
@@ -407,7 +454,7 @@ def process_single_segment(seg: dict, platform_name: str, video_path: str, words
 
         if hook_is_at_start:
             # Hook 在片头 → 只切一次正片，直接输出
-            cut_segment(platform_name, video_path, start, end, str(seg_tmp), words_data=words_data, mutes=mutes, is_hook=False, full_segments=full_segments, v_duration=v_duration, bitrate=bitrate, subtitle_en=subtitle_en)
+            cut_segment(platform_name, video_path, start, end, str(seg_tmp), words_data=words_data, mutes=mutes, is_hook=False, full_segments=full_segments, v_duration=v_duration, bitrate=bitrate, subtitle_en=subtitle_en, emotions=seg_emotions)
             if final_path.exists(): final_path.unlink()
             seg_tmp.rename(final_path)
             print(f"  ✅ [{clip_num:02d}] [高潮已在开头] 吸附对齐成功，直接输出正片！")
@@ -417,15 +464,32 @@ def process_single_segment(seg: dict, platform_name: str, video_path: str, words
             hook_mutes = [m for m in mutes if aligned_hook_start <= m["start"] <= aligned_hook_end]
 
             with ThreadPoolExecutor(max_workers=2) as _cut_executor:
-                # Gemini 修复：透传 subtitle_en 确保 Hook 压制和主正片压制都带上英文翻译层
-                _f_main = _cut_executor.submit(cut_segment, platform_name, video_path, start, end, str(seg_tmp), words_data, mutes, False, full_segments, v_duration, bitrate, subtitle_en)
-                _f_hook = _cut_executor.submit(cut_segment, platform_name, video_path, hook_start, hook_end, str(hook_tmp), words_data, hook_mutes, True, full_segments, v_duration, bitrate, subtitle_en)
+                # antigravity: 透传 subtitle_en 确保 Hook 压制和主正片压制都带上英文翻译层
+                _f_main = _cut_executor.submit(cut_segment, platform_name, video_path, start, end, str(seg_tmp), words_data, mutes, False, full_segments, v_duration, bitrate, subtitle_en, seg_emotions)
+                _f_hook = _cut_executor.submit(cut_segment, platform_name, video_path, hook_start, hook_end, str(hook_tmp), words_data, hook_mutes, True, full_segments, v_duration, bitrate, subtitle_en, seg_emotions)
                 _f_main.result()
                 _f_hook.result()
             
             # 物理重编码拼接黄金 Hook 片头 + 主片段
             if final_path.exists(): final_path.unlink()
             
+            # ── antigravity: 智能语义自适应转场决策 ──
+            # 依据切片主导情绪、高能标记和标题调性，自动匹配最合适的高性能转场动效
+            transition_type = "fade"
+            slice_emotions = [
+                e.get("emotion", "neutral") for e in full_segments 
+                if start <= e["start"] <= end
+            ]
+            is_high_energy = seg.get("highlight", False) or any(emo in ("anger", "happy") for emo in slice_emotions)
+            is_scornful = any(emo == "scorn" for emo in slice_emotions) or "？" in title or "?" in title
+
+            if is_high_energy:
+                transition_type = "slideleft"  # 高燃/喜怒大开大合 -> 滑动平移
+            elif is_scornful:
+                transition_type = "wipeleft"   # 悬疑反转/冷嘲热讽 -> 擦除扫过
+            else:
+                transition_type = "fade"       # 温和陈述/悲伤科普 -> 交叉叠影
+
             # 检测 resource/ 目录下的过场动效，按文件名排序后轮播匹配
             clip_concat_list = [str(hook_tmp)]
             if transition_files:
@@ -434,7 +498,7 @@ def process_single_segment(seg: dict, platform_name: str, video_path: str, words
                 print(f"  ✨ [{clip_num:02d}] 注入过场动效: {transition_path.name} (轮播 {(clip_num - 1) % len(transition_files) + 1}/{len(transition_files)})")
             clip_concat_list.append(str(seg_tmp))
             
-            concat_clips(platform_name, clip_concat_list, str(final_path), bitrate=bitrate)
+            concat_clips(platform_name, clip_concat_list, str(final_path), bitrate=bitrate, transition_type=transition_type)
             
             # 清理物理临时中转片
             hook_tmp.unlink(missing_ok=True)
@@ -536,9 +600,11 @@ def main():
                 
             video_path = resolve_real_video_path(metadata["video_path"])
             platform_name = metadata["platform_name"]
+            # antigravity: 解包 words_data、full_segments 与 seg_emotions，彻底打通剪辑引擎多维数据流
             words_data = metadata["words_data"]
             segments = metadata["segments"]
             full_segments = metadata.get("full_segments", [])
+            seg_emotions = metadata.get("seg_emotions", {})
             
             platform_dir = info_file.parent
             print(f"\n👉 [{idx}/{len(info_files)}] 正在为平台 [{platform_name.upper()}] 渲染高清 Hook 切片矩阵...")
@@ -554,7 +620,7 @@ def main():
             print(f"  ↳ 启动 ThreadPoolExecutor 并发调度，线程数: {max_workers}，待压制切片数: {total_clips}")
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 futures = {
-                    executor.submit(process_single_segment, seg, platform_name, video_path, words_data, full_segments, platform_dir, v_duration, transition_files, bitrate): seg
+                    executor.submit(process_single_segment, seg, platform_name, video_path, words_data, full_segments, platform_dir, v_duration, transition_files, bitrate, seg_emotions): seg
                     for seg in segments
                 }
                 
