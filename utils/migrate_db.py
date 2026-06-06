@@ -1,7 +1,7 @@
 import sqlite3
 from pathlib import Path
 
-DB_FILE = Path("/Users/hrobrty/Desktop/教学视频/video_clipper/data/analytics.db")
+DB_FILE = Path(__file__).resolve().parent.parent / "data" / "analytics.db"
 
 conn = sqlite3.connect(DB_FILE)
 cursor = conn.cursor()
