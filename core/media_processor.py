@@ -156,7 +156,20 @@ def transcribe(audio_path: str, model_name: str = "small", device: str = "cpu", 
     if cache_key not in _WHISPER_MODEL_CACHE:
         if log_callback:
             log_callback(f"📦 正在首次加载 Faster-Whisper 模型权重 ({model_name})...")
-        _WHISPER_MODEL_CACHE[cache_key] = WhisperModel(model_name, device=device, compute_type=compute_type)
+            
+        import os
+        cpu_cores = os.cpu_count() or 4
+        # 如果是 CPU 模式，我们利用 VAD 自动切片并开启多 Worker 并发听写
+        _num_workers = max(1, int(cpu_cores * 0.6)) if device == "cpu" else 1
+        _cpu_threads = 2 if _num_workers > 1 else 0
+        
+        _WHISPER_MODEL_CACHE[cache_key] = WhisperModel(
+            model_name, 
+            device=device, 
+            compute_type=compute_type,
+            cpu_threads=_cpu_threads,
+            num_workers=_num_workers
+        )
         
     model = _WHISPER_MODEL_CACHE[cache_key]
     segments, info = model.transcribe(
@@ -266,6 +279,7 @@ def transcribe(audio_path: str, model_name: str = "small", device: str = "cpu", 
     speed_str = ", ".join(top_speed_windows)
 
     # ── 繁→简转换（zhconv，纯本地零 API 成本）──
+    # antigravity: 支持通过 config.json 中的 simplify_chinese 参数开关控制，并新增 zhconv 缺失时自动 pip 部署自愈逻辑以防流程中断
     simplify_chinese = True
     try:
         cfg_path = Path(__file__).resolve().parent.parent / "config.json"
@@ -610,17 +624,18 @@ def cut_segment(
 def extract_visual_dynamism_timeline(video_path: str, duration: float, target_segments: list = None) -> list:
     """
     自适应靶向多模态视觉雷达算法：
-    1. 接收 target_segments 区间列表，实现靶向帧差分分析，极大节约计算算力。
-    2. 针对超过 10 分钟的长视频（如播客、访谈、网课等静态画面流派），自动启用极速直通车，返回默认活跃值，瞬间秒杀磁盘 I/O 延迟！
+    # antigravity: 1. 接收 target_segments 区间列表，实现靶向帧差分分析，极大节约计算算力。
+    # antigravity: 2. 针对 Darwin (macOS) 系统，自动启用极速直通车，100% 避开 FFMPEG 频繁 seek 导致的假死与死锁问题，大幅降低 macOS 下的 I/O 和解码开销。
+    # antigravity: 3. 针对超过 10 分钟的长视频自动启用极速直通车，返回默认活跃值，秒杀磁盘 I/O 延迟！
     """
     timeline = [5.0] * int(duration + 5)
     
     # ── 【极速直通车】Mac系统与长视频访谈类一秒穿透 ──
+    # antigravity: macOS 环境下 OpenCV 对 FFMPEG 的 seek 定位存在多线程死锁风险，直接直通自愈
     import platform
     if platform.system() == "Darwin" or duration > 600:
         reason = "macOS 系统 (OpenCV-FFMPEG 频繁空降易死锁)" if platform.system() == "Darwin" else f"超长视频 ({duration/60:.1f}分钟)"
         print(f"  📷 [多模态视觉雷达] 检测到 {reason}，自动启用极速直通车算法，100% 避开解码挂起与死锁！")
-        # antigravity: Mac下直接直通，免除解码死锁与性能损耗
         return timeline
 
     try:

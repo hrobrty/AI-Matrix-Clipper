@@ -6,6 +6,8 @@
 import os
 import re
 import json
+import logging
+import typing
 import platform
 import subprocess
 import tempfile
@@ -93,13 +95,6 @@ EMOTION_PROFILES = {
     "fear":     (0.9,  0,   -1, 1.5, r"{\t(0,50,\fscx95\fscy95)\t(50,100,\fscx105\fscy105)\t(100,150,\fscx100\fscy100)}"),  # 原地高频微缩放模拟发抖
     "scorn":    (1.1,  40,  -1, 2.5, r"{\i1}"),             # 略微上浮，斜体冷嘲
     "highlight": (1.4, 100, -1, 4.0, r"{\fad(150,150)\fscx90\fscy90\t(0,150,\fscx110\fscy110)\t(150,300,\fscx100\fscy100)}"), # 高能金句：平稳膨胀爆出并带光晕感
-}
-
-# ── 平台字号自适应 ──
-PLATFORM_FONT_SCALE = {
-    "bilibili": 1.0,   # 1920×1080 横屏
-    "douyin":  1.15,   # 1080×1920 竖屏，字稍大
-    "sph":     1.15,   # 视频号同竖屏
 }
 
 
@@ -375,11 +370,12 @@ def generate_ass(
     platform_name: str = "bilibili",
     video_width: int = 1920,
     video_height: int = 1080,
-    subtitle_en: str = "",
+    subtitle_en: typing.Union[dict, str] = None,
     emotions: dict = None,
     orig_start: float = None,
     orig_end: float = None,
     is_hook: bool = False,
+    highlight_words: list = None,
 ) -> str:
     """
     生成 ASS 字幕文件内容。
@@ -414,8 +410,11 @@ def generate_ass(
                 emotion = emotions[key].get("emotion", emotion)
                 highlight = emotions[key].get("highlight", highlight)
 
+        # 传递绝对 index，以便和 LLM 生成的英文字幕坐标系对齐！
+        absolute_idx = full_segments.index(e) + 1 if e in full_segments else i + 1
+
         clip_entries.append({
-            "index": i + 1,
+            "index": absolute_idx,
             "start": start_rel,
             "end": end_rel,
             "text": e.get("text", "").strip(),
@@ -441,17 +440,25 @@ def generate_ass(
             if curr["end"] < curr["start"] + 0.1:
                 curr["end"] = curr["start"] + 0.1
 
-    # antigravity: LLM 输出带 [N] 前缀，按索引精确映射，不依赖 count 匹配，避免英文错行
-    # ── 4. 英文翻译：解析 LLM 输出的 [N] 前缀，按索引精确映射 ──
+    # ── 4. 英文翻译：支持 JSON 字典或旧版字符串，精确映射 ──
     en_lines = []
     if mode in ("en", "bilingual", "dual") and subtitle_en:
         en_map = {}
-        for m in re.finditer(r"\[(\d+)\]\s*(.+?)(?=\[\d+\]|\Z)", subtitle_en, re.DOTALL):
-            idx = int(m.group(1))
-            text = m.group(2).strip()
-            text = re.sub(r"\\[Nn]$", "", text).strip()
-            if text:
-                en_map[idx] = text
+        if isinstance(subtitle_en, dict):
+            # 新版字典模式
+            for k, v in subtitle_en.items():
+                if isinstance(v, str) and str(k).isdigit():
+                    text = re.sub(r"\\[Nn]$", "", v).strip()
+                    if text:
+                        en_map[int(k)] = text
+        elif isinstance(subtitle_en, str):
+            # 兼容旧版字符串模式
+            for m in re.finditer(r"\[(\d+)\]\s*(.+?)(?=\[\d+\]|\Z)", subtitle_en, re.DOTALL):
+                idx = int(m.group(1))
+                text = m.group(2).strip()
+                text = re.sub(r"\\[Nn]$", "", text).strip()
+                if text:
+                    en_map[idx] = text
 
         for e in clip_entries:
             en_idx = e["index"]
@@ -473,27 +480,27 @@ def generate_ass(
     # ── 7. 构建样式 Styles ──
     cn_font_name = profile.get("font_cn", SUBTITLE_FONT_CN)
     en_font_name = profile.get("font_en", SUBTITLE_FONT_EN)
-    scale = PLATFORM_FONT_SCALE.get(platform_name, 1.0)
-    
+
     # antigravity: 还原 ASS 虚拟画布大小与视频物理分辨率一致，使配置字号直接对应物理像素值，不再写死 1080，
     # 这样在相同的字号配置下，横屏与竖屏中字体的物理像素大小恒定一致，避免横屏字体物理尺寸反而比竖屏小的反逻辑现象。
     canvas_height = video_height
     canvas_width = video_width
     is_vertical = video_height > video_width
-    
-    # 基准字号：直接取用户配置的字号，加平台比例微调即可，绝不进行主观分辨率拉伸，也不锁死 120/80 的上限
+
+    # 字号：宽度驱动，config 作下限（平台可设更高但不可低于宽度比例）
     cn_size_base = profile.get("cn_size", CN_FONT_SIZE)
-    cn_size = int(cn_size_base * scale)
-    cn_size = max(12, cn_size)  # 仅设底限，不设上限
+    cn_size = max(cn_size_base, int(video_width * 0.048))
 
     en_size_base = profile.get("en_size", EN_FONT_SIZE)
-    en_size = int(en_size_base * scale)
-    en_size = max(10, en_size)  # 仅设底限，不设上限
+    en_size = max(en_size_base, int(cn_size * 0.62))
+    if mode == "off" or mode == "cn":
+        en_size = max(10, en_size_base)
 
-    # 距底边边距自适应映射（在实际视频画布分辨率内计算）
+    # 底边距：高度驱动，config 作下限
     margin_bottom_base = profile.get("margin_bottom", 80 if platform_name == "bilibili" else 120)
-    en_margin_v = int(margin_bottom_base * scale)
-    cn_margin_v = en_margin_v + en_size + int(10 * scale)
+    margin_bottom_base = max(margin_bottom_base, int(video_height * 0.12))
+    en_margin_v = margin_bottom_base
+    cn_margin_v = en_margin_v + en_size + 10
 
     ass_lines = [
         "[Script Info]",
@@ -514,6 +521,9 @@ def generate_ass(
         f"Style: EN,{en_font_name},{en_size},&H00FFFFFF,&H00FFFFFF,"
         f"&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,"
         f"2,10,10,{en_margin_v},1",
+        f"Style: CN_HIGHLIGHT,{cn_font_name},{cn_size},&H0000FFFF,&H00FFFFFF,"
+        f"&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,"
+        f"2,10,10,{cn_margin_v},1",
     ]
 
     _emotion_enabled = _SUBTITLE_CONFIG.get("subtitle_emotion_color", False)
@@ -559,6 +569,32 @@ def generate_ass(
         is_high_energy = _emotion_enabled and (
             is_highlight or emo in ("anger", "happy", "fear")
         )
+        
+        # --- 词级花字弹射与三级变速注入 ---
+        def _inject_highlight_tags(raw_text: str, words: list, is_hook_mode: bool, is_high_energy_mode: bool) -> str:
+            _words = [w for w in (words or []) if w and w in raw_text]
+            if not _words:
+                if is_hook_mode:
+                    return f"{{\\c&H00D7FF&}}{raw_text}"  # Hook 兜底全黄
+                return raw_text
+                
+            if is_hook_mode:
+                result_text = f"{{\\c&H00D7FF&}}{raw_text}"
+                pop_color = "{\\c&H0000FF&}" # 大红
+                reset_color = "{\\c&H00D7FF&}" # 恢复大黄
+            elif is_high_energy_mode:
+                result_text = raw_text
+                pop_color = "{\\c&H0000FF&}" # 正片高能：大红
+                reset_color = "{\\r}" # 恢复预设白
+            else:
+                result_text = raw_text
+                pop_color = "{\\c&H00D7FF&}" # 正片普通：亮黄
+                reset_color = "{\\r}" # 恢复预设白
+                
+            pop_tag = f"{pop_color}{{\\t(0,150,\\fscx150\\fscy150)\\t(150,300,\\fscx100\\fscy100)}}"
+            for w in _words:
+                result_text = result_text.replace(w, f"{pop_tag}{w}{reset_color}")
+            return result_text
 
         if is_high_energy:
             if emo in ("anger", "happy", "sad", "fear", "scorn"):
@@ -574,6 +610,8 @@ def generate_ass(
             emo_font_size = int(cn_size * scale_factor)
             effective_max_chars = max(4, int(canvas_width * fill_ratio / emo_font_size))
             hl_text = _break_cn_lines(text, effective_max_chars)
+            # 注入词级花字特效
+            hl_text = _inject_highlight_tags(hl_text, highlight_words, is_hook, is_high_energy)
             ass_lines.append(
                 f"Dialogue: 0,{start_ass},{end_ass},{hl_style},,0,0,0,,{{\\pos({_cx},{hl_y})}}{hl_tag}{hl_text}"
             )
@@ -583,6 +621,8 @@ def generate_ass(
             n_y = _bottom_cn_y - neutral_cfg[1]
             n_tag = neutral_cfg[4] if (_emotion_enabled and _animations_enabled) else ""
             n_text = _break_cn_lines(text, _base_max_chars)
+            # 注入词级花字特效
+            n_text = _inject_highlight_tags(n_text, highlight_words, is_hook, is_high_energy)
             ass_lines.append(
                 f"Dialogue: 0,{start_ass},{end_ass},{neutral_style},,0,0,0,,{{\\pos({_cx},{n_y})}}{n_tag}{n_text}"
             )
@@ -677,3 +717,26 @@ def burn_subtitles(
     except Exception as e:
         print(f"  ⚠️ [字幕烧录] 异常，跳过字幕: {e}")
         return False
+
+
+# antigravity: 中文关键词 → 情绪映射（本地规则，零 token 成本，便于后续跟踪）
+_EMOTION_KEYWORDS = {
+    "anger":  ["操", "他妈的", "气死", "愤怒", "可恶", "混蛋", "去死", "受不了", "忍不了", "滚", "凭什么", "你算老几", "恶心", "烦死了", "烦不烦"],
+    "sad":    ["难过", "伤心", "痛苦", "绝望", "孤独", "寂寞", "哭", "眼泪", "悲哀", "心碎", "崩溃", "失落", "无助", "可怜", "悲伤", "想死"],
+    "happy":  ["开心", "快乐", "高兴", "太棒了", "爽", "激动", "幸福", "牛逼", "厉害", "绝了", "无敌", "完美", "哈哈哈", "笑死", "牛", "666", "起飞", "爱了"],
+    "fear":   ["害怕", "恐怖", "可怕", "吓人", "紧张", "心惊", "慌了", "完了", "死定了", "救命", "危险", "恐惧", "慌", "心虚"],
+    "scorn":  ["呵呵", "就这", "就这?", "切", "嗤", "垃圾", "废物", "不配", "你也配", "弱爆", "俩下", "你也行", "so what", "无所谓", "随便"],
+}
+
+
+# antigravity: 关键词匹配情绪分类，无匹配返回 neutral，便于后续跟踪
+def _classify_emotion(text: str) -> str:
+    text_lower = text.lower()
+    for emotion, keywords in _EMOTION_KEYWORDS.items():
+        for kw in keywords:
+            if kw in text_lower:
+                return emotion
+    return "neutral"
+
+
+

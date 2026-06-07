@@ -87,10 +87,96 @@ def resolve_en_font_path(family: str, weight: str = "regular") -> str:
 
 def generate_ai_cover_background(summary: str, cover_text: str, out_img_path: str, is_horizontal: bool = True) -> tuple:
     """
-    开源版不支持 AI 绘图封面（Tier 1 使用截图封面），
-    始终返回 False 触发截图降级。
+    使用 SiliconFlow 托管的开源天花板 FLUX 根据切片简介与核心 Slogan 自动绘制高网感封面背景图
+    已完全剔除旧的 DALL-E 3 接口，转为纯净、极致性价比的 FLUX 生图流。
     """
-    return False, ""
+    try:
+        from llm.llm_processor import call_llm_with_fallback, router
+
+        sf_client, _ = router.get_client("siliconflow")
+        sf_key = os.getenv("SILICONFLOW_API_KEY")
+        if not sf_key:
+            return False, ""
+
+        # 1. 大模型设计英文绘图 Prompt (基于 DeepSeek/Poe 设计)
+        system_prompt = (
+            "You are a master AI art prompt designer for FLUX.\n"
+            "Your task is to design a highly visual, symbolic, and high-concept cinematic background prompt "
+            "based on the video summary and core title provided. The image will be used as a background "
+            "for a high-end personal development or business video cover.\n\n"
+            "Requirements:\n"
+            "- Genre: Modern minimalist conceptual photography, dark cinematic lighting, highly symbolic (e.g. chess board, lonely door, glowing key, hourglass, silhouette of a thinker).\n"
+            "- Tone: Solitude, struggle, power, enlightenment, high-vibe, slightly dramatic.\n"
+            "- Composition: Clean center or slightly off-center subject with ample negative space around the bottom and sides for large text overlays.\n"
+            "- Style: Highly professional digital art or realistic photography, depth of field, 8k resolution.\n"
+            "- IMPORTANT: Output the prompt directly in plain English. NEVER include any markdown formatting, quotes, or preambles."
+        )
+        user_prompt = f"Video Title: {cover_text}\nVideo Summary: {summary}"
+
+        if router.is_disabled("ai_cover_design"):
+            raise Exception("ai_cover_design slot disabled")
+        print("🚀 [AI 绘图] 正在调用大模型为封面量身设计视觉艺术 Prompt...")
+        flux_prompt = call_llm_with_fallback(
+            slot_name="ai_cover_design",
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            task_name="FLUX 封面创意 Prompt 设计"
+        )
+        if isinstance(flux_prompt, dict):
+            flux_prompt = flux_prompt.get("prompt", str(flux_prompt))
+
+        sf_model = os.getenv("SILICONFLOW_MODEL",
+                             "black-forest-labs/FLUX.1-schnell")
+        print(f"🎨 [FLUX 渲染] 正在使用硅基流动 {sf_model} 模型绘制高品质底图...")
+
+        # 通过 router 获取 SiliconFlow 客户端，支持热插拔
+        response = sf_client.images.generate(
+            model=sf_model,
+            prompt=flux_prompt,
+            size="1024x1024",
+            n=1
+        )
+
+        image_data = response.data[0]
+
+        if image_data.url:
+            # URL 格式响应：直接下载
+            import urllib.request
+            proxy = os.getenv("GLOBAL_PROXY")
+            if proxy:
+                proxy_handler = urllib.request.ProxyHandler(
+                    {"http": proxy, "https": proxy})
+                opener = urllib.request.build_opener(proxy_handler)
+            else:
+                opener = urllib.request.build_opener()
+            opener.addheaders = [('User-Agent', 'Mozilla/5.0')]
+            urllib.request.install_opener(opener)
+            # 引入 3 次重试下载机制，防止由于网络波动导致图片下载不完整 (retrieval incomplete)
+            max_download_retries = 3
+            for attempt in range(1, max_download_retries + 1):
+                try:
+                    urllib.request.urlretrieve(image_data.url, out_img_path)
+                    break
+                except Exception as download_err:
+                    if attempt == max_download_retries:
+                        raise download_err
+                    print(
+                        f"  ⚠️ [网络波动] 封面背景图下载第 {attempt} 次失败: {download_err}，正在重试...")
+        elif image_data.b64_json:
+            # Base64 格式响应：直接解码写盘
+            import base64
+            img_bytes = base64.b64decode(image_data.b64_json)
+            with open(out_img_path, "wb") as f:
+                f.write(img_bytes)
+        else:
+            raise ValueError("FLUX 返回了空的图像数据（既没有 URL 也没有 b64_json）")
+
+        print(f"🎉 [FLUX 成功] 原画背景图下载完成！-> {Path(out_img_path).name}")
+        return True, flux_prompt
+
+    except Exception as e:
+        print(f"⚠️ [FLUX 绘图失败，降级截图]: {e}")
+        return False, ""
 
 
 def extract_frame(video_path: str, out_img_path: str, time_sec=2.0):
@@ -586,7 +672,7 @@ def add_cover_effects(image_path: str, title: str, output_path: str, clip_title:
     2. 非对称字号：每行独立计算字号，短句极大化，长句自动收紧
     3. 色彩矩阵优化：红字改用黑边，强化宿命感与阴暗、残酷、反常识的文案张力
     4. 高阶协调与高级感：双黑金/香槟金透明哑光胶囊设计，像素级垂直居中
-    5. 视觉质检自愈机制：若 force_high_contrast=True，自动缩容并强行切换高亮对比度颜色
+    5. GPT-4o 视觉质检自愈机制：若 force_high_contrast=True，自动缩容并强行切换高亮对比度颜色
     """
     if emotional_color is None or emotion_type is None:
         emotional_color, inferred_emotion_type = match_emotional_color(
@@ -1213,7 +1299,7 @@ def main():
     parser.add_argument("--ai-bg", action="store_true",
                         help="是否使用 AI (DALL-E 3) 绘图代替视频截图作为封面底图")
     parser.add_argument("--cover-qa", action="store_true",
-                        help="是否启用封面视觉质检自愈机制")
+                        help="是否启用 GPT-4o 封面视觉质检自愈机制")
     args = parser.parse_args()
 
     clips_dir = Path(args.dir).resolve() if args.dir else CLIPS_DIR_DEFAULT
@@ -1428,22 +1514,22 @@ def main():
 
                 # 2. 挂载插件化热插拔视觉质检自愈中间件 (Pluggable Middleware)
                 if args.cover_qa:
-                    print(f"👁️ [视觉质检] 启动封面多模态美学评估: {final_path.name}")
+                    print(f"👁️ [GPT-4o 视觉质检] 启动封面多模态美学评估: {final_path.name}")
                     from llm.llm_processor import audit_visual_quality
                     qa_res = audit_visual_quality(
                         str(final_path), audit_type="cover")
 
                     if not qa_res.get("pass", True):
                         print(
-                            f"  ❌ [质检打回 - 得分: {qa_res.get('score', 0)}]: {qa_res.get('reason')}")
-                        print(f"  👉 正在基于质检审计建议执行【高对比度色彩与文字自适应缩容重绘】...")
+                            f"  ❌ [GPT-4o 质检打回 - 得分: {qa_res.get('score', 0)}]: {qa_res.get('reason')}")
+                        print(f"  👉 正在基于 GPT-4o 审计建议执行【高对比度色彩与文字自适应缩容重绘】...")
                         # 开启高对比度换色与文字 8 折等比防撞缩容 (传递 summary 以便自适应情感配色识别，传参 is_ai_bg 与 MVT 特征实现高度定制路由)
                         add_cover_effects(str(bg_path), cover_text, str(final_path), clip_title=title, force_high_contrast=True,
                                           summary=summary, is_ai_bg=use_ai_bg, mvt_font=mvt_font, color_strategy=color_strategy, mvt_layout=mvt_layout, clip_duration=video_dur, top_keywords=tags)
                         print("  ✅ [自愈完成] 封面高对比度重绘成功！")
                     else:
                         print(
-                            f"  ✓ [质检通过 - 得分: {qa_res.get('score', 100)}]")
+                            f"  ✓ [GPT-4o 质检通过 - 得分: {qa_res.get('score', 100)}]")
 
             except Exception as e:
                 print(f"❌ 渲染失败 (序号 {seq_num}): {e}")

@@ -30,6 +30,7 @@
     "subtitle_animations": "动画特效字幕 — 情绪/金句字幕生成酷炫的弹出、缩放或淡入淡出动画特效开关",
     "subtitle_breath_split": "呼吸间隔切段 — 自动检测中文字幕中的标点，将其切分为独立的多段小字幕依次呈现（仅纯中文字幕模式生效）",
     "simplify_chinese": "繁体转简体开关 — 自动将繁体中文字幕转换为简体中文",
+    "enable_stage2_merge": "Stage 2 合并开关 — 将 2A(生成) 与 2B(盲审) 合并为一次调用，节约一次 API 往返",
     "video_encoder": "视频编码器 — libx264(兼容性最好)/libx265(体积更小)/h264_videotoolbox(Mac硬件加速)"
   },
   "cache_expiration_days": 14,
@@ -40,8 +41,19 @@
   "subtitle_animations": true,
   "subtitle_breath_split": true,
   "simplify_chinese": true,
+  "enable_stage2_merge": true,
   "only_txt_metadata": false,
-  "video_encoder": "libx264",
+  "video_encoder": "h264_videotoolbox",
+  "_b_roll_help": {
+    "enable": "是否开启 B-Roll 空镜头注入（需要 PEXELS_API_KEY）",
+    "start_time": "B-Roll 空镜头切入时间(秒)",
+    "duration": "B-Roll 空镜头持续时间(秒)"
+  },
+  "b_roll": {
+    "enable": false,
+    "start_time": 2.0,
+    "duration": 2.5
+  },
   "_platforms_comment": "发布平台。开源版仅 bilibili",
   "target_platforms": [
     "bilibili"
@@ -53,8 +65,8 @@
   },
   "whisper": {
     "model": "small",
-    "device": "cpu",
-    "compute_type": "int8"
+    "device": "auto",
+    "compute_type": "auto"
   },
   "_platform_configs_help": {
     "seg_min": "最短切片时长(秒)",

@@ -99,7 +99,7 @@ def load_prompt_config(platform_name: str, prompt_type: str, genre: str = None, 
 
             # 2.5 冷启动：_main.txt 不存在时自动从 generic 生成
             if not main_file.exists():
-                sync_main_prompt(platform_name, genre, log_callback=log_callback)
+                sync_main_prompt(platform_name, genre, log_callback)
 
             # 3. 从 user_generic.json 提取品类规则
             generic_json = pdir / "user_generic.json"

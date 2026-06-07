@@ -31,20 +31,13 @@ for path in ["/usr/local/bin", "/opt/homebrew/bin"]:
     if path not in os.environ.get("PATH", ""):
         os.environ["PATH"] = f"{path}{os.pathsep}{os.environ.get('PATH', '')}"
 
-# 加载 .env 环境变量并动态注入全局网络代理
+# 加载 .env 环境变量
 load_dotenv()
-global_proxy = os.getenv("GLOBAL_PROXY")
-if global_proxy:
-    os.environ["HTTP_PROXY"] = global_proxy
-    os.environ["HTTPS_PROXY"] = global_proxy
-    os.environ["ALL_PROXY"] = global_proxy
-
-# ── 开源版标记：HAS_PRO 强制锁定 ──
-HAS_PRO = False  # 开源版标记：不包含 Pro 模块
 
 # ─────────────────────────────────────────────
 # 【运行环境自检】
 # ─────────────────────────────────────────────
+# antigravity: 引入运行环境自检机制，便于后续跟踪
 REQUIRED_CONDA_ENV = "video_clipper"
 REQUIREMENTS_FILE = Path(__file__).resolve().parent / "requirements.txt"
 
@@ -58,8 +51,7 @@ def check_environment():
     # 1. 检查 conda 环境
     conda_env = os.environ.get("CONDA_DEFAULT_ENV", "")
     if conda_env != REQUIRED_CONDA_ENV:
-        print(f"⚠️  [环境警告] 当前 conda 环境为 '{conda_env or '(无)'}'，推荐使用 '{REQUIRED_CONDA_ENV}'")
-        print(f"   激活命令: source /opt/anaconda3/etc/profile.d/conda.sh && conda activate {REQUIRED_CONDA_ENV}")
+        print(f"💡 建议切换到专用环境以获得最佳性能: conda activate {REQUIRED_CONDA_ENV}")
         all_ok = False
 
     # 2. 检查依赖版本
@@ -119,8 +111,32 @@ if CONFIG_FILE.exists():
 
         _whisper_cfg = _loaded_config.get("whisper", {})
         WHISPER_MODEL = _whisper_cfg.get("model", "small")
-        WHISPER_DEVICE = _whisper_cfg.get("device", "cpu")
-        WHISPER_COMPUTE_TYPE = _whisper_cfg.get("compute_type", "int8")
+        
+        # ── 🚀 跨平台 AI 算力自适应 (Whisper 听写引擎加速) ──
+        WHISPER_DEVICE = _whisper_cfg.get("device", "auto")
+        WHISPER_COMPUTE_TYPE = _whisper_cfg.get("compute_type", "auto")
+        
+        import platform
+        if platform.system() == "Darwin":
+            # 修复 Mac 上的 PyTorch 与 CTranslate2 OpenMP 冲突：Mac 不存在 CUDA，直接走纯 CPU
+            if WHISPER_DEVICE == "auto":
+                WHISPER_DEVICE = "cpu"
+            if WHISPER_COMPUTE_TYPE == "auto":
+                WHISPER_COMPUTE_TYPE = "int8"
+        else:
+            # Win/Linux 平台，安全执行 CUDA 硬件侦测
+            if WHISPER_DEVICE == "auto" or WHISPER_COMPUTE_TYPE == "auto":
+                try:
+                    import torch
+                    if torch.cuda.is_available():
+                        WHISPER_DEVICE = "cuda"
+                        WHISPER_COMPUTE_TYPE = "float16"  # NVIDIA 显卡跑 fp16 极速且省显存
+                    else:
+                        WHISPER_DEVICE = "cpu"
+                        WHISPER_COMPUTE_TYPE = "int8"
+                except ImportError:
+                    WHISPER_DEVICE = "cpu"
+                    WHISPER_COMPUTE_TYPE = "int8"
 
         PLATFORM_CONFIGS = _loaded_config.get("platform_configs", {})
     except Exception as _cfg_err:
@@ -164,15 +180,15 @@ OUTPUT_ROOT_DIR = VIDEOS_DIR / "clips"  # 统一输出根目录
 
 # 跨平台编码器与网络代理动态适配
 CURRENT_OS = platform.system()
-if CURRENT_OS == "Darwin":
-    V_ENCODER = "h264_videotoolbox"
-    V_BITRATE = "10M"
-elif CURRENT_OS == "Windows":
-    V_ENCODER = os.getenv("VIDEO_ENCODER", "libx264")
-    V_BITRATE = "5M"
-else:
-    V_ENCODER = "libx264"
-    V_BITRATE = "5M"
+# antigravity: 优先读 config.json 的 video_encoder，env 可覆盖，都没有则按平台默认
+_default_enc = "h264_videotoolbox" if CURRENT_OS == "Darwin" else "libx264"
+try:
+    _cfg_enc = _loaded_config.get("video_encoder", _default_enc)
+except NameError:
+    _cfg_enc = _default_enc
+V_ENCODER = os.getenv("VIDEO_ENCODER", _cfg_enc)
+_default_br = "10M" if CURRENT_OS == "Darwin" else "5M"
+V_BITRATE = os.getenv("VIDEO_BITRATE", _default_br)
 
 GLOBAL_PROXY = os.getenv("GLOBAL_PROXY", None)
 
@@ -276,9 +292,6 @@ def build_llm_transcript(segments: list[dict], include_meta: bool = True) -> str
     return "\n".join(lines)
 
 
-
-
-
 def analyze_with_llm(platform_name: str, genre: str, transcript: str, segments: list[dict], video_name: str, energy_str: str, pause_str: str, speed_str: str, video_path: str = None) -> dict:
     import hashlib
 
@@ -316,12 +329,12 @@ def analyze_with_llm(platform_name: str, genre: str, transcript: str, segments: 
         min_segs = max(2, int(duration_mins / 2.5))
         max_segs = max(4, int(duration_mins / 1.3))
 
-    log(f"根据原视频时长 {duration_mins:.1f} 分钟，动态比例设定候选切片范围: {min_segs} - {max_segs} 个")
+    log(f"根据视频时长 {duration_mins:.1f} 分钟，预计切分 {min_segs}-{max_segs} 个精华片段")
 
-    # 4. 动态裁剪 transcript 长度，确保不超过大模型上限
+    # 4. 动态裁剪 transcript 长度，确保不超过大模型上限 (比如 QWEN 的 30720 限制)
     MAX_TRANSCRIPT_LEN = 20000
     if len(transcript) > MAX_TRANSCRIPT_LEN:
-        log(f"⚠️ 转录文本超长 ({len(transcript)} 字)，正在裁剪至 {MAX_TRANSCRIPT_LEN} 字以防大模型报错...", "warn")
+        log(f"📝 字幕文本较长 ({len(transcript)} 字)，正在智能精简以适配 AI 处理能力...", "warn")
         truncated_transcript = transcript[:MAX_TRANSCRIPT_LEN]
         last_nl = truncated_transcript.rfind('\n')
         if last_nl > 0:
@@ -377,7 +390,7 @@ def analyze_with_llm(platform_name: str, genre: str, transcript: str, segments: 
             with open(cache_file, "r", encoding="utf-8") as f:
                 cached_res = json.load(f)
             log(
-                f"⚡ [LLM 智能缓存命中] -> 成功为 [{platform_name.upper()}] 复用历史大模型协同分析成果，实现毫秒级零延迟处理！", "ok")
+                f"⚡ 命中 AI 分析缓存，[{platform_name.upper()}] 平台结果立即可用，省去重复分析", "ok")
 
             # 🚀【触碰激活机制】更新缓存文件修改时间 (touch)，代表它今天又被再次使用，重新拉满生存寿命！
             try:
@@ -394,7 +407,7 @@ def analyze_with_llm(platform_name: str, genre: str, transcript: str, segments: 
     # 🕵️‍♂️ 【全自动提示词片段特征动态提取】
     # 为了完全遵循"使用 txt 文件控制提示词"这一铁律，绝不在 Python 中硬编码任何提示词细节，
     # 我们在运行时动态解析加载的 user_prompt，将其中的标题规范 (style_guide) 与封面标语规范 (slogan_constraint) 提取出来，
-    # 并无损注入到 Stage 2 (DeepSeek 情绪裁判) 和 Stage 3 (DeepSeek 合规终审) 的大模型协同子阶段中！
+    # 并无损注入到 Stage 2 (DeepSeek 情绪裁判) 和 Stage 3 (Poe/Claude 合规终审) 的大模型协同子阶段中！
     style_guide = ""
     slogan_constraint = ""
     try:
@@ -430,7 +443,7 @@ def analyze_with_llm(platform_name: str, genre: str, transcript: str, segments: 
     except Exception as _ext_err:
         log(f"⚠️ 动态分析提示词规范失败: {_ext_err}，将使用备用缺省规范进行协同处理。", "warn")
 
-    log(f"启动双模型交叉审查协同分析 [{platform_name.upper()} 模式]...")
+    log(f"🤖 启动 AI 协同分析 [{platform_name.upper()}] — 多模型交叉审查确保切片质量...")
     from llm.llm_processor import orchestrate_analysis_cooperative
     res = orchestrate_analysis_cooperative(
         platform_name=platform_name,
@@ -452,7 +465,7 @@ def analyze_with_llm(platform_name: str, genre: str, transcript: str, segments: 
         try:
             with open(cache_file, "w", encoding="utf-8") as f:
                 json.dump(res, f, ensure_ascii=False, indent=2)
-            log(f"💾 [LLM 智能缓存已保存] -> {cache_file.name}", "ok")
+            log(f"💾 AI 分析结果已缓存，下次处理同一视频可直接复用", "ok")
         except Exception as cache_write_err:
             log(f"⚠️ 写入 LLM 缓存失败: {cache_write_err}", "warn")
     return res
@@ -508,7 +521,7 @@ def analyze_global_theme_and_tag(transcript_snippet: str, hook_slogans: list[str
     )
 
     try:
-        log(f"调用 DeepSeek 进行全局『合集标签与分集主题包装』[{platform_name.upper()}] AI 语义计算...")
+        log(f"🏷️  正在为切片生成合集标签与系列主题 [{platform_name.upper()}]...")
         from llm.llm_processor import call_llm_with_fallback, router
         if router.is_disabled("brand_tagging"):
             raise Exception("brand_tagging slot disabled")
@@ -594,14 +607,15 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
         out_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"\n{'═'*60}")
-    print(f"  ◆ 开始深度流水线处理: {video_path.name}")
+    print(f"  🎬 开始智能切片: {video_path.name}")
+    print(f"  📋 流程：语音识别 → AI分析 → 智能剪辑 → 字幕渲染 → 封面生成")
     print(f"{'═'*60}")
 
     audio_path = None
     try:
         cache_path = out_dir / "whisper_cache.json"
         if cache_path.exists():
-            log("找到底层转录缓存，跳过音频提取与Faster-Whisper，直接进入分流剪辑...")
+            log("📦 发现之前的语音识别结果，跳过重复处理，直接进入 AI 分析...")
             with open(cache_path, "r", encoding="utf-8") as f:
                 cache_data = json.load(f)
             energy_str = cache_data["energy_str"]
@@ -610,10 +624,10 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
             speed_str = cache_data["speed_str"]
             words_data = cache_data.get("words_data", [])
             
-            # 兼容旧缓存：检测是否缺失情绪或高能打标
+            # # antigravity: 兼容旧缓存，若缺失情绪/高能打标则触发全局大模型预处理升级
             needs_processing = any("emotion" not in seg or "highlight" not in seg for seg in segments)
             if needs_processing:
-                log("⚠️ 检测到旧版缓存缺失情绪/高能打标，触发全局大模型预处理升级...")
+                log("⚠️ 旧版缓存缺少 AI 情绪标记，正在自动升级...")
                 from llm.llm_processor import process_global_transcript
                 segments = process_global_transcript(segments, log_callback=log)
                 cache_data["segments"] = segments
@@ -623,9 +637,9 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
             # ──────────────────────────────────────────────────
             # 基础重度计算层：双平台仅跑一次，彻底节约CPU
             # ──────────────────────────────────────────────────
-            log("[1/3] 提取纯净音频流...")
+            log("🎤 [1/3] 正在从视频中提取音频...")
             audio_path = extract_audio(str(video_path))
-            log(f"[2/3] 分析多模态声学特征 (Wave+NumPy)...")
+            log(f"📊 [2/3] 正在分析语音节奏与情绪波动...")
             energy_str = analyze_audio_features(audio_path)
             segments, pause_str, speed_str, words_data = transcribe(
                 audio_path, WHISPER_MODEL, WHISPER_DEVICE, WHISPER_COMPUTE_TYPE, log_callback=log
@@ -635,7 +649,7 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
                 log("转录无文字，跳过", "error")
                 return
 
-            # 全局大模型文本预处理（错别字精校、情绪与金句打标）
+            # # antigravity: 全局大模型文本预处理（包含 25 句语义纠错、情绪与金句打标等）
             from llm.llm_processor import process_global_transcript
             segments = process_global_transcript(segments, log_callback=log)
 
@@ -645,24 +659,24 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
                     "pause_str": pause_str, "speed_str": speed_str, "words_data": words_data
                 }, f, ensure_ascii=False)
 
-        # 保存可读转录文本
+        # 保存文本
         with open(out_dir / "transcript.txt", "w", encoding="utf-8") as f:
             f.write(build_transcript_text(segments))
 
         # ──────────────────────────────────────────────────
         # 跨平台公共计算层：提升到循环外避免重复开销
         # ──────────────────────────────────────────────────
-        # 🔮 自动靶向检测重点视频画面活跃跃动度，辅助黄金 Hook 视觉卡位！
+        # # antigravity: 自动靶向检测重点视频画面活跃跃动度，辅助黄金 Hook 视觉卡位！
         if video_path and segments and "visual_score" not in segments[0]:
             try:
-                # 筛选高潜力片段进行靶向扫描：只看大模型认证过的“金句 (highlight: True)”！极大收缩火力！
+                # # antigravity: 筛选高潜力片段进行靶向扫描，只看大模型认证过的金句 (highlight: True)
                 target_segments = []
                 for seg in segments:
                     if seg.get("highlight", False):
                         target_segments.append((int(seg["start"]), int(seg["end"])))
 
                 from core.media_processor import extract_visual_dynamism_timeline
-                log(f"  📷 [多模态视觉雷达] 正在对 {len(target_segments)} 个金句潜力片段进行精准空降扫描...")
+                log(f"  🎥 [3/3] 正在扫描 {len(target_segments)} 个片段画面活跃度，辅助定位最佳剪辑点...")
                 v_duration = segments[-1]["end"] if segments else 0
                 visual_timeline = extract_visual_dynamism_timeline(
                     str(video_path), v_duration, target_segments)
@@ -688,7 +702,7 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
                             (wps_score * 0.2) + (seg["visual_score"] * 0.4)
                         seg["emotion_idx"] = round(new_emotion, 1)
                         
-                # 将非常昂贵的视觉雷达与综合 emotion_idx 更新持久化到 cache，以后秒跳过！
+                # # antigravity: 将昂贵的视觉雷达与综合 emotion_idx 更新持久化到 cache，以后秒跳过
                 try:
                     with open(cache_path, "r", encoding="utf-8") as f:
                         cache_data = json.load(f)
@@ -697,15 +711,13 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
                         json.dump(cache_data, f, ensure_ascii=False)
                 except Exception as ce:
                     log(f"  ⚠️ 缓存写入失败: {ce}", "warn")
-                        
             except Exception as _vis_err:
                 log(f"  ⚠️ 附加视觉动感度特征失败: {_vis_err}", "warn")
 
-        # 本地关键词分类（零 API 成本），替代原 LLM 风格分类
         transcript = build_llm_transcript(segments, include_meta=False)
-        from llm.llm_processor import local_genre_classify
-        genre = local_genre_classify(transcript, video_path.name)
-        log(f"🎬 [本地风格诊断] -> 本视频自动归类为: 【{genre.upper()}】风格！")
+        from llm.llm_processor import classify_video_genre
+        genre = classify_video_genre(video_path.name, transcript)
+        log(f"🏷️  内容风格识别: 【{genre.upper()}】，将按此风格定制标题和封面")
 
         # 自动同步焦点品类到 _main.txt（有数据用数据，无数据用当前视频品类）
         try:
@@ -716,50 +728,89 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
             log(f"  ⚠️ 焦点品类同步跳过: {fg_err}", "warn")
 
         # ──────────────────────────────────────────────────
-        # 平台路由分流剪辑层：纵向并行遍历
+        # 平台路由分流剪辑层：横向并行遍历 (ThreadPoolExecutor)
         # ──────────────────────────────────────────────────
+        import concurrent.futures
+
+
+        # =================================================================
+        # 平台路由分流剪辑层：横向并行遍历 (ThreadPoolExecutor)
+        # =================================================================
+
         # 收集需要处理的物理目录（去重：douyin+sph 共用 douyin/ 目录）
-        processed_dirs = set()
+        folder_to_platforms = {}
         for platform_name in TARGET_PLATFORMS:
             folder_name = PLATFORM_CONFIGS[platform_name].get("folder_name", platform_name)
+            if folder_name not in folder_to_platforms:
+                folder_to_platforms[folder_name] = []
+            folder_to_platforms[folder_name].append(platform_name)
+
+        def process_folder_group(folder_name, platforms_in_group):
+            primary_platform = platforms_in_group[0]
             platform_out_dir = out_dir / folder_name
 
             print(f"\n    ┌──────────────────────────────────────────────┐")
-            print(f"    │ 🚀 正在切分 [{platform_name.upper()}] 平台专线视频")
+            print(f"    │ 🧠 AI 正在分析 [{primary_platform.upper()}] 平台最佳切片方案...")
             print(f"    └──────────────────────────────────────────────┘")
 
-            # 共用目录已由其他平台处理过 → 跳过 LLM + 剪辑，只做 DB 注册
-            if folder_name in processed_dirs:
-                platform_out_dir = out_dir / folder_name  # 指向共享目录
-                log(f"   ♻️  复用 [{folder_name}] 目录已有切片（与前置平台共用 9:16 竖版视频）", "info")
-                # 读取已有 analysis 并注册到当前平台
-                analysis_path = platform_out_dir / "analysis.json"
-                if analysis_path.exists():
-                    with open(analysis_path, "r", encoding="utf-8") as f:
-                        analysis = json.load(f)
-                    quality_segs = analysis.get("segments", [])
-                    g = analysis.get("genre", "academic")
-                    _ensure_segment_tags(quality_segs, g)
-                    try:
-                        register_segments_to_sqlite(
-                            video_path.name, platform_name, quality_segs, g)
-                        log(f"   ✅ [{platform_name.upper()}] SQLite 段注册完成 ({len(quality_segs)} 个切片)", "ok")
-                    except Exception as reg_db_e:
-                        log(f"   ⚠️ SQLite 本地注册失败: {reg_db_e}", "warn")
-                continue
-
-            processed_dirs.add(folder_name)
             platform_out_dir.mkdir(exist_ok=True)
 
-            # 1. 跑大模型分析
-            analysis = analyze_with_llm(platform_name, genre, transcript, segments,
-                                        video_path.name, energy_str, pause_str, speed_str, video_path=video_path)
+            # 检测新 Prompt 文件是否存在（开源版无新 Prompt），不存在则降级到旧路径
+            _hook_radar_prompt = Path(__file__).resolve().parent / "prompts" / "global_hook_radar_system.txt"
+            if _hook_radar_prompt.exists():
+                # ── 新路径：Phase A + Phase B 两阶段 Hook Radar ──
+                from llm.llm_processor import run_platform_hook_radar
+
+                branding_guidelines = ""
+                try:
+                    from llm.prompt_loader import load_branding_guidelines
+                    branding_guidelines = load_branding_guidelines(primary_platform, genre)
+                except Exception:
+                    pass
+
+                macro_strategy = ""
+                try:
+                    from security import get_macro_strategy
+                    macro = get_macro_strategy()
+                    macro_strategy = macro.get("topic_polarization_prompt", "")
+                except Exception:
+                    pass
+
+                platform_hook_clusters = run_platform_hook_radar(
+                    segments,
+                    platform_name=primary_platform,
+                    branding_guidelines=branding_guidelines,
+                    macro_strategy=macro_strategy,
+                    log_callback=log
+                )
+
+                from llm.llm_processor import run_platform_expansion_and_packaging
+                analysis = run_platform_expansion_and_packaging(
+                    platform_name=primary_platform,
+                    hook_clusters=platform_hook_clusters,
+                    segments=segments,
+                    genre=genre,
+                    video_name=video_path.name,
+                    energy_str=energy_str,
+                    pause_str=pause_str,
+                    speed_str=speed_str,
+                    video_path=video_path,
+                    log_callback=log
+                )
+            else:
+                # ── 降级路径：旧版 Stage 1→2→3 串行分析（兼容开源版 prompts）──
+                log("📂 检测到开源版 Prompt 结构，使用经典 Stage 1-3 分析路径", "info")
+                analysis = analyze_with_llm(
+                    primary_platform, genre, transcript, segments,
+                    video_path.name, energy_str, pause_str, speed_str,
+                    str(video_path) if video_path else None
+                )
 
             seg_list = analysis.get("segments", [])
 
             # ── Hook 时长硬约束 ──
-            hook_min = PLATFORM_CONFIGS[platform_name]["hook_min"]
-            hook_max = PLATFORM_CONFIGS[platform_name]["hook_max"]
+            hook_min = PLATFORM_CONFIGS[primary_platform]["hook_min"]
+            hook_max = PLATFORM_CONFIGS[primary_platform]["hook_max"]
             for s in seg_list:
                 h = s.get("hook")
                 if not h or "start" not in h or "end" not in h:
@@ -773,7 +824,7 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
             quality_segs = [s for s in seg_list if s.get(
                 "hook", {}).get("score", 0) >= 8]
 
-            # 修复：兼容 bool 和 int 类型的限制，允许传入具体的数字限制压制数量
+            # # antigravity: 兼容 bool 和 int 类型的限制，允许传入具体的数字限制压制数量
             limit_val = 0
             if isinstance(is_test_3, bool):
                 limit_val = 3 if is_test_3 else 0
@@ -793,7 +844,43 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
             transcript_snippet = build_transcript_text(
                 segments)[:8000]
             global_branding = analyze_global_theme_and_tag(
-                transcript_snippet, hook_slogans, platform_name)
+                transcript_snippet, hook_slogans, primary_platform)
+
+            # antigravity: 为每个切片的 hook 预注入中英文字幕条目，写入 analysis.json
+            for qseg in quality_segs:
+                hook = qseg.get("hook")
+                if not hook:
+                    continue
+                hook_subtitle_cn = []
+                hook_subtitle_en = {}
+                for si, s in enumerate(segments):
+                    if s["end"] > hook["start"] + 0.05 and s["start"] < hook["end"] - 0.05:
+                        hook_subtitle_cn.append({
+                            "start": s["start"],
+                            "end": s["end"],
+                            "text": s.get("text", "").strip(),
+                            "emotion": s.get("emotion", "neutral"),
+                            "highlight": s.get("highlight", False),
+                        })
+                seg_subtitle_en = qseg.get("subtitle_en", "")
+                if hook_subtitle_cn and seg_subtitle_en:
+                    if isinstance(seg_subtitle_en, dict):
+                        for si, s in enumerate(segments):
+                            if s["end"] > hook["start"] + 0.05 and s["start"] < hook["end"] - 0.05:
+                                idx_key = str(si + 1)
+                                if idx_key in seg_subtitle_en:
+                                    hook_subtitle_en[idx_key] = seg_subtitle_en[idx_key]
+                    elif isinstance(seg_subtitle_en, str):
+                        import re as _re
+                        en_str_map = {}
+                        for m in _re.finditer(r"\[(\d+)\]\s*(.+?)(?=\[\d+\]|\Z)", seg_subtitle_en, _re.DOTALL):
+                            en_str_map[int(m.group(1))] = m.group(2).strip()
+                        for si, s in enumerate(segments):
+                            if s["end"] > hook["start"] + 0.05 and s["start"] < hook["end"] - 0.05:
+                                if si + 1 in en_str_map:
+                                    hook_subtitle_en[str(si + 1)] = en_str_map[si + 1]
+                hook["subtitle_cn"] = hook_subtitle_cn
+                hook["subtitle_en"] = hook_subtitle_en
 
             analysis["collection_tag"] = global_branding.get(
                 "collection_tag", "男性成长")
@@ -805,18 +892,28 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
             with open(platform_out_dir / "analysis.json", "w", encoding="utf-8") as f:
                 json.dump(analysis, f, ensure_ascii=False, indent=2)
 
-            # 💡 注册到 SQLite
+            # 💡 注册到 SQLite (主平台)
             try:
                 g = analysis.get("genre", "academic")
                 register_segments_to_sqlite(
-                    video_path.name, platform_name, quality_segs, g)
+                    video_path.name, primary_platform, quality_segs, g)
             except Exception as reg_db_e:
                 log(f"⚠️ SQLite 本地注册失败: {reg_db_e}", "warn")
+                
+            # 处理共享该目录的其他平台
+            for other_platform in platforms_in_group[1:]:
+                log(f"   ♻️  复用 [{folder_name}] 目录已有切片（与前置平台共用 9:16 竖版视频）-> 注册给 {other_platform.upper()}", "info")
+                try:
+                    register_segments_to_sqlite(
+                        video_path.name, other_platform, quality_segs, g)
+                    log(f"   ✅ [{other_platform.upper()}] SQLite 段注册完成 ({len(quality_segs)} 个切片)", "ok")
+                except Exception as reg_db_e:
+                    log(f"   ⚠️ SQLite 本地注册失败: {reg_db_e}", "warn")
 
-            log(f"[{platform_name.upper()}] 匹配到 {len(quality_segs)} 个高质量话题切片。")
+            log(f"✅ [{primary_platform.upper()}] AI 筛选出 {len(quality_segs)} 个精华片段，即将开始剪辑渲染")
 
             titles_lines = [
-                f"视频源：{video_path.name} | 目标平台：{platform_name.upper()}", ""]
+                f"视频源：{video_path.name} | 目标平台：{primary_platform.upper()}", ""]
             clip_num = 0
 
             # 2. 收集原始切片元数据并写入 clips_info.json
@@ -827,10 +924,12 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
                 hook = seg["hook"]
                 fname = f"{clip_num:02d}_{sanitize(title)}.mp4"
 
-                # antigravity: 自动从 segments 中根据 Hook 时间轴拼装出 Hook 的完整文本内容并实时输出
-                hook_texts = [s["text"].strip() for s in segments if s["end"] > hook["start"] + 0.05 and s["start"] < hook["end"] - 0.05]
-                hook_full_text = "".join(hook_texts) if hook_texts else "（未匹配到字幕）"
+                # # antigravity: 自动从 segments 中根据 Hook 时间轴拼装出 Hook 的完整文本内容并实时输出
+                hook_cn_entries = hook.get("subtitle_cn", [])
+                hook_full_text = "".join([h.get("text", "") for h in hook_cn_entries]) if hook_cn_entries else "（未匹配到字幕）"
                 log(f"  🎬 [{clip_num:02d}] 【{title}】 选定 Hook 片头: {hook_full_text}")
+
+                hook_subtitle_en = hook.get("subtitle_en", {})
 
                 metadata_segments.append({
                     "clip_num": clip_num,
@@ -840,13 +939,16 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
                     "hook_start": hook["start"],
                     "hook_end": hook["end"],
                     "banned_words": seg.get("banned_words", []),
-                    "subtitle_en": seg.get("subtitle_en", ""),
+                    "subtitle_en": seg.get("subtitle_en", ""),  # segment 级字幕（主正片用）
+                    "hook_subtitle_cn": hook_cn_entries,  # hook 专属中文字幕条目
+                    "hook_subtitle_en": hook_subtitle_en,  # hook 专属英文字幕
+                    "highlight_words": seg.get("highlight_words", []),  # # antigravity: 动态痛点词透传
                     "fname": fname
                 })
 
                 # 针对 B站平台，自适应自动生成"高能时间戳跳转标记"
                 timestamps_desc = ""
-                if platform_name == "bilibili":
+                if primary_platform == "bilibili":
                     hook_len = hook["end"] - hook["start"]
                     timestamps_desc = f"\n\n⏰ 视频高能分段跳转时间戳：\n00:00 🎬 黄金Hook高能片头轰炸"
 
@@ -875,7 +977,7 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
                 titles_lines.append(
                     f"{clip_num:02d}. 【{title}】\n    文件：{fname}")
                 titles_lines.append(
-                    f"    黄金 Hook 片头 ({hook['start']:.1f}s - {hook['end']:.1f}s)：{hook_full_text}")
+                    f"    黄金 Hook 片头 ({hook['start']:.1f}s - {hook['end']:.1f}s)：{hook_full_text}")  # # antigravity: 输出 Hook 文本
                 titles_lines.append(
                     f"    摘要：{seg.get('summary', '')}{timestamps_desc}")
                 if 'tags' in seg and seg['tags']:
@@ -883,6 +985,9 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
                 if 'cover_slogan' in seg:
                     titles_lines.append(
                         f"    封面标语：{seg.get('cover_slogan', '')}")
+                if 'highlight_words' in seg and seg['highlight_words']:
+                    titles_lines.append(
+                        f"    🩸 痛点词血刃高亮：{', '.join(seg['highlight_words'])}")
                 if 'slogan_comment' in seg and seg['slogan_comment']:
                     titles_lines.append(
                         f"    🔥 预埋置顶神评：{seg.get('slogan_comment', '')}")
@@ -891,7 +996,7 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
                         f"    💬 引导三连神弹幕：{seg.get('slogan_danmaku', '')}")
                 titles_lines.append("")
 
-            # 构建情绪字典供字幕渲染：按 (start, end) → {emotion, highlight}
+            # # antigravity: 构建情绪字典供字幕渲染：按 (start, end) → {emotion, highlight}
             seg_emotions = {}
             for s in segments:
                 if "emotion" in s:
@@ -906,16 +1011,30 @@ def process_video(video_path: Path, output_base: Path, is_test_3: bool = False):
             with open(clips_info_path, "w", encoding="utf-8") as f:
                 json.dump({
                     "video_path": str(video_path.absolute()),
-                    "platform_name": platform_name,
+                    "platform_name": primary_platform,
                     "words_data": words_data,
-                    "seg_emotions": seg_emotions,
+                    "seg_emotions": seg_emotions,  # # antigravity: 情绪字典
                     "segments": metadata_segments,
-                    # antigravity: full_segments 替代原 SRT 文件，作为字幕渲染的时间戳唯一数据源
                     "full_segments": analysis.get("cleaned_segments", segments)
                 }, f, ensure_ascii=False, indent=2)
 
             with open(platform_out_dir / "titles.txt", "w", encoding="utf-8") as f:
                 f.write("\n".join(titles_lines))
+
+        # 使用 ThreadPoolExecutor 并发处理各平台分组
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(TARGET_PLATFORMS)) as executor:
+            futures = []
+            for folder_name, platforms_in_group in folder_to_platforms.items():
+                futures.append(executor.submit(process_folder_group, folder_name, platforms_in_group))
+            
+            # 等待所有分组处理完成
+            for future in concurrent.futures.as_completed(futures):
+                try:
+                    future.result()
+                except Exception as e:
+                    log(f"⚠️ 平台并发处理异常: {e}", "error")
+                    import traceback
+                    traceback.print_exc()
 
     finally:
         if audio_path and os.path.exists(audio_path):
@@ -998,6 +1117,7 @@ def global_auto_number_folders(clips_dir: Path):
 
 
 def main():
+    # # antigravity: 启动环境自检
     check_environment()
     start_time = time.time()
 
@@ -1008,7 +1128,8 @@ def main():
         or os.environ.get("ONLY_TXT_METADATA", "").lower() in ("true", "1", "yes")
         or ONLY_TXT_METADATA
     )
-    # antigravity: 动态匹配 --test N 或 --test-N 命令行标记以控制测试切片输出数量，默认 3
+    
+    # # antigravity: 动态匹配 --test N 或 --test-N 命令行标记以控制测试切片输出数量，默认 3
     test_limit = 0
     if "--test" in sys.argv:
         idx = sys.argv.index("--test")
@@ -1033,12 +1154,8 @@ def main():
         if a == "--tier" and i + 1 < len(sys.argv):
             os.environ["VIDEO_CLIPPER_TIER"] = sys.argv[i + 1]
             break
-    # 开源版限制：仅 Tier 1 可用
-    if os.environ.get("VIDEO_CLIPPER_TIER", "1") not in ("1", ""):
-        print("[开源版] --tier 仅支持 1（基础版）。Tier 2/3 需 OmniMatrix-Pro 完整版。")
-        sys.exit(1)
 
-    # antigravity: 过滤掉命令行标记，避免污染视频路径解析并过滤 --test 后紧跟的数字参数
+    # # antigravity: 过滤掉命令行标记，避免污染视频路径解析，并过滤 --test 后紧跟的数字参数
     args_filtered = []
     sys_args_1 = sys.argv[1:]
     idx = 0
@@ -1129,10 +1246,10 @@ def main():
             traceback.print_exc()
     # ── 【终极抽离】调用 add_hooks_to_clips.py 对生成的原始切片统一进行黄金高潮片头压制 ──
     if is_only_txt:
-        log("🎬 [DEBUG 模式] 已跳过调用 add_hooks_to_clips.py 物理压制视频，仅输出 titles.txt 和 analysis.json 元数据供你评判！", "ok")
+        log("📝 [仅分析模式] 已生成切片方案（标题/封面语/标签），跳过视频渲染", "ok")
     else:
         try:
-            log("🎬 开始调用 add_hooks_to_clips.py 为所有新生成的切片统一压制黄金 Hook 片头...", "info")
+            log("🎬 开始渲染切片视频（裁剪 + 片头拼接 + 字幕 + 封面）...", "info")
             script_path = Path(__file__).resolve().parent / \
                 "add_hooks_to_clips.py"
             python_executable = sys.executable
@@ -1140,16 +1257,16 @@ def main():
             if Path(venv_python).exists():
                 python_executable = venv_python
             subprocess.run([python_executable, str(script_path)], check=True)
-            log("✅ add_hooks_to_clips.py 执行完毕，黄金高潮片头全部压制完成！", "ok")
+            log("✅ 切片视频渲染完成！", "ok")
         except Exception as e:
             log(f"⚠️ 执行 add_hooks_to_clips.py 失败: {e}", "warn")
 
     elapsed_time = time.time() - start_time
     mins, secs = divmod(int(elapsed_time), 60)
     print(f"\n{'═'*60}")
-    print(f"  ★ 双平台并联矩阵剪辑全量完成！")
-    print(f"  输出总线请查看：{OUTPUT_ROOT_DIR}")
-    print(f"  ⏱️ 任务总耗时: {mins:02d} 分 {secs:02d} 秒 ({elapsed_time:.2f} 秒)")
+    print(f"  🎉 智能切片全部完成！")
+    print(f"  📂 输出目录：{OUTPUT_ROOT_DIR}")
+    print(f"  ⏱️  总耗时：{mins}分{secs}秒")
     print(f"{'═'*60}\n")
 
 

@@ -17,6 +17,7 @@ import json
 import time
 import subprocess
 import sys
+import typing
 from pathlib import Path
 from dotenv import load_dotenv
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -34,34 +35,19 @@ load_dotenv()
 from video_clipper import (
     PLATFORM_CONFIGS, ENABLE_ANTI_BAN, V_ENCODER, V_BITRATE, sanitize
 )
-ENABLE_MUTING = os.getenv("ENABLE_BANNED_WORD_MUTING", "true").lower() in ("true", "1", "yes")
+# antigravity: 优先读 config.json，env 覆盖
+_enable_muting = True
+try:
+    _cfg = json.loads((Path(__file__).resolve().parent / "config.json").read_text(encoding="utf-8"))
+    _enable_muting = _cfg.get("enable_banned_word_muting", True)
+except Exception:
+    pass
+ENABLE_MUTING = os.getenv("ENABLE_BANNED_WORD_MUTING", str(_enable_muting)).lower() in ("true", "1", "yes")
 from core.media_processor import (
     video_duration, align_semantic_boundaries, resolve_real_video_path
 )
 
 CLIPS_DIR = Path(__file__).resolve().parent / "videos" / "clips"
-
-def _burn_subtitles_on_clip(out_path: str, words_data: list, seg_start: float, seg_end: float, platform_name: str, full_segments: list = None):
-    """字幕烧录辅助：config.json → .env 覆盖 → 自动判断"""
-    import os as _os
-    subtitle_mode = _os.getenv("SUBTITLE_MODE", "").lower()
-    if not subtitle_mode:
-        try:
-            import json
-            cfg_path = Path(__file__).resolve().parent / "config.json"
-            cfg = json.loads(cfg_path.read_text())
-            subtitle_mode = cfg.get("subtitle_profiles", {}).get(platform_name, {}).get("mode", "off")
-        except Exception:
-            subtitle_mode = "off"
-    if subtitle_mode == "off" or not full_segments:
-        return
-    try:
-        from rendering.subtitle_renderer import generate_ass, burn_subtitles
-        ass_content = generate_ass(words_data, full_segments, seg_start, seg_end, mode=subtitle_mode, platform_name=platform_name)
-        if ass_content:
-            burn_subtitles(out_path, ass_content, out_path)
-    except Exception as e:
-        print(f"  ⚠️ [字幕] 烧录失败（非致命，已跳过）: {e}")
 
 
 def get_video_bitrate(video_path: str) -> str:
@@ -101,7 +87,7 @@ def get_video_dimensions(video_path: str) -> tuple:
     except Exception:
         return 1920, 1080
 
-def cut_segment(platform_name: str, video_path: str, start: float, end: float, out_path: str, words_data: list = None, mutes: list = None, is_hook: bool = False, full_segments: list = None, v_duration: float = 0.0, bitrate: str = "5M", subtitle_en: str = "", emotions: dict = None):
+def cut_segment(platform_name: str, video_path: str, start: float, end: float, out_path: str, words_data: list = None, mutes: list = None, is_hook: bool = False, full_segments: list = None, v_duration: float = 0.0, bitrate: str = "5M", subtitle_en: typing.Union[dict, str] = None, emotions: dict = None, highlight_words: list = None, b_roll_path: str = None):
     """
     自适应物理切割、词级时间戳吸附与防封重度音频混淆压制引擎
     """
@@ -130,15 +116,26 @@ def cut_segment(platform_name: str, video_path: str, start: float, end: float, o
         except Exception:
             subtitle_mode = "off"
 
-    if subtitle_mode != "off" and full_segments:
+    # 按当前平台名解析字幕模式（不依赖模块级全局变量，避免 platform_name 未定义时回退为 off）
+    _sub_mode = os.getenv("SUBTITLE_MODE", "").lower()
+    if not _sub_mode:
+        try:
+            _cfg_path = Path(__file__).resolve().parent / "config.json"
+            _cfg_json = json.loads(_cfg_path.read_text())
+            _sub_mode = _cfg_json.get("subtitle_profiles", {}).get(platform_name, {}).get("mode", "off")
+        except Exception:
+            _sub_mode = "off"
+
+    if _sub_mode != "off" and full_segments:
         try:
             from rendering.subtitle_renderer import generate_ass
             # antigravity: 将从 JSON 解包的英文字幕 subtitle_en 透传给 generate_ass，打通英文字幕的压制与烧录流程
             vw, vh = get_video_dimensions(video_path)
-            if platform_name == "douyin":
+            # antigravity: 兼容多平台，抖音和视频号(sph)均为 1080x1920 竖屏分辨率，便于后续跟踪
+            if platform_name in ("douyin", "sph"):
                 vw, vh = 1080, 1920
             # antigravity: 透传 emotions 情绪金句和 is_hook 状态以防排版拉伸和错位
-            ass_content = generate_ass(words_data, full_segments, safe_start, safe_end, mode=subtitle_mode, platform_name=platform_name, subtitle_en=subtitle_en, video_width=vw, video_height=vh, orig_start=start, orig_end=end, emotions=emotions, is_hook=is_hook)
+            ass_content = generate_ass(words_data, full_segments, safe_start, safe_end, mode=_sub_mode, platform_name=platform_name, subtitle_en=subtitle_en, video_width=vw, video_height=vh, orig_start=start, orig_end=end, emotions=emotions, is_hook=is_hook, highlight_words=highlight_words)
             if ass_content:
                 import tempfile
                 with tempfile.NamedTemporaryFile(mode="w", suffix=".ass", delete=False, encoding="utf-8") as f:
@@ -154,8 +151,9 @@ def cut_segment(platform_name: str, video_path: str, start: float, end: float, o
     
     # ── 画幅与防封去重混淆滤镜 ──
     vf_filters = []
-    if platform_name == "douyin":
-        # 抖音 9:16 横转竖毛玻璃分流布局
+    # antigravity: 兼容多平台，视频号(sph)也应用 9:16 横转竖毛玻璃背景分流布局，便于后续跟踪
+    if platform_name in ("douyin", "sph"):
+        # 抖音/视频号 9:16 横转竖毛玻璃分流布局
         douyin_layout = (
             "split[bg][v];"
             "[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,gblur=sigma=25[bg_blur];"
@@ -165,7 +163,14 @@ def cut_segment(platform_name: str, video_path: str, start: float, end: float, o
         vf_filters.append(douyin_layout)
         if ENABLE_ANTI_BAN:
             # 画面微小缩放与光影扰动查重绕过
-            deep_wash = os.getenv("ENABLE_DEEP_WASH", "true").lower() in ("true", "1", "yes")
+            # antigravity: 优先读 config.json 的 enable_deep_wash，env 可覆盖
+            _dw = True
+            try:
+                _dw_cfg = json.loads((Path(__file__).resolve().parent / "config.json").read_text(encoding="utf-8"))
+                _dw = _dw_cfg.get("enable_deep_wash", True)
+            except Exception:
+                pass
+            deep_wash = os.getenv("ENABLE_DEEP_WASH", str(_dw)).lower() in ("true", "1", "yes")
             if deep_wash:
                 # 深度像素洗白：噪声破坏 OCR 字识别 + 色偏 + 微弱柔焦破坏文字边缘锐度
                 # noise=8 人眼几乎不可见但足以干扰 OCR 特征点匹配
@@ -182,6 +187,17 @@ def cut_segment(platform_name: str, video_path: str, start: float, end: float, o
         # B站 16:9 横屏底层查重绕过
         if ENABLE_ANTI_BAN:
             vf_filters.append("scale=iw*1.01:-1,crop=iw/1.01:ih/1.01,scale=trunc(iw/2)*2:trunc(ih/2)*2")
+
+    # ── 【提前应用 ASS 字幕】在物理变速 setpts 之前应用字幕，防止字幕滞后！
+    if ass_path:
+        from rendering.subtitle_renderer import FONTS_DIR
+        import platform
+        safe_ass_path = str(ass_path).replace("\\", "/")
+        safe_fonts_dir = str(FONTS_DIR).replace("\\", "/")
+        if platform.system() == "Windows":
+            safe_ass_path = safe_ass_path.replace(":", "\\:")
+            safe_fonts_dir = safe_fonts_dir.replace(":", "\\:")
+        vf_filters.append(f"ass={safe_ass_path}:fontsdir={safe_fonts_dir}")
 
     # ── 【物理变速】画面同步进行 setpts 物理加速，与 ASR 干扰 atempo 保持像素级音画同步！
     if ENABLE_ANTI_BAN:
@@ -271,21 +287,64 @@ def cut_segment(platform_name: str, video_path: str, start: float, end: float, o
             
         af_str = ",".join(af_parts) if af_parts else ""
         
-    if ass_path:
-        from rendering.subtitle_renderer import FONTS_DIR
-        safe_ass_path = ass_path.replace("\\", "/")
-        safe_fonts_dir = str(FONTS_DIR).replace("\\", "/")
-        vf_filters.append(f"ass={safe_ass_path}:fontsdir={safe_fonts_dir}")
-
-    vf_str = ",".join(vf_filters) if vf_filters else ""
-    if vf_str: cmd.extend(["-vf", vf_str])
-    if af_str: cmd.extend(["-af", af_str])
+    # ass_path 已经提前处理了
+    cmd.extend(["-c:v", V_ENCODER, "-b:v", bitrate, "-profile:v", "high", "-c:a", "aac", "-b:a", "192k"])
+    if "hevc" in V_ENCODER:
+        cmd.extend(["-tag:v", "hvc1"]) # Apple HEVC 兼容性补丁
         
-    cmd.extend([
-        "-t", f"{output_duration:.3f}",
-        "-c:v", V_ENCODER, "-b:v", bitrate, "-profile:v", "high",
-        "-c:a", "aac", "-b:a", "192k"
-    ])
+    # ── B-Roll 智能注入逻辑 ──
+    if is_hook and b_roll_path and os.path.exists(b_roll_path):
+        cmd.extend(["-i", b_roll_path])
+        
+        # 读取 B-Roll 时长控制参数
+        cfg_start = 2.0
+        cfg_duration = 2.5
+        try:
+            _cfg_path = Path(__file__).resolve().parent / "config.json"
+            if _cfg_path.exists():
+                with open(_cfg_path, "r", encoding="utf-8") as cf:
+                    _tmp_cfg = json.load(cf)
+                    cfg_start = float(_tmp_cfg.get("b_roll", {}).get("start_time", 2.0))
+                    cfg_duration = float(_tmp_cfg.get("b_roll", {}).get("duration", 2.5))
+        except Exception:
+            pass
+            
+        # B-Roll 出现时机：默认第 2 秒开始，持续 2.5 秒（保证不超出视频长度）
+        broll_start = min(cfg_start, output_duration * 0.4)
+        broll_end = min(broll_start + cfg_duration, output_duration - 0.2)
+        
+        # 构建 B-Roll 遮罩树
+        if filter_complex:
+            # 已经有音频 filter_complex 了
+            new_fc = filter_complex + f";[1:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920[broll_scaled];[0:v][broll_scaled]overlay=x=0:y=0:enable='between(t,{broll_start:.2f},{broll_end:.2f})'[v_broll]"
+        else:
+            new_fc = f"[1:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920[broll_scaled];[0:v][broll_scaled]overlay=x=0:y=0:enable='between(t,{broll_start:.2f},{broll_end:.2f})'[v_broll]"
+            
+        if vf_filters:
+            new_fc += f";[v_broll]{','.join(vf_filters)}[v_with_vf]"
+            out_v_node = "[v_with_vf]"
+        else:
+            out_v_node = "[v_broll]"
+            
+            
+        # 替换 cmd 里的 filter_complex
+        if "-filter_complex" in cmd:
+            fc_idx = cmd.index("-filter_complex")
+            cmd[fc_idx + 1] = new_fc
+            # 修改 map
+            map_idx = cmd.index("0:v") # 原来的视频流
+            cmd[map_idx] = out_v_node
+        else:
+            cmd.extend(["-filter_complex", new_fc, "-map", out_v_node])
+            if af_str:
+                cmd.extend(["-map", "0:a", "-af", af_str])
+            else:
+                cmd.extend(["-map", "0:a"])
+    else:
+        # 传统模式
+        vf_str = ",".join(vf_filters) if vf_filters else ""
+        if vf_str: cmd.extend(["-vf", vf_str])
+        if af_str: cmd.extend(["-af", af_str])
     if V_ENCODER == "libx264":
         cmd.extend(["-preset", "fast", "-crf", "23"])
         
@@ -333,7 +392,8 @@ def concat_clips(platform_name: str, clip_paths: list[str], out_path: str, bitra
         res = subprocess.check_output(probe_cmd).decode().strip().split('x')
         target_w, target_h = res[0], res[1]
     except Exception:
-        target_w, target_h = ("1080", "1920") if platform_name == "douyin" else ("1920", "1080")
+        # antigravity: 兼容多平台，抖音和视频号(sph)均为 1080x1920 竖屏分辨率，便于后续跟踪
+        target_w, target_h = ("1080", "1920") if platform_name in ("douyin", "sph") else ("1920", "1080")
 
     # 检测是否符合 xfade 转场条件（只有 Hook 与正片 2 段视频）
     use_xfade = False
@@ -417,6 +477,67 @@ def process_single_segment(seg: dict, platform_name: str, video_path: str, words
     hook_end = seg["hook_end"]
     banned_words = list(seg.get("banned_words", []))
     subtitle_en = seg.get("subtitle_en", "")  # antigravity: 从元数据中解包出英文字幕段落并传递给 cut_segment 压制
+    highlight_words = seg.get("highlight_words", [])  # antigravity: 提取痛点词供花字系统使用
+
+    # antigravity: 为 hook 构建独立字幕数据集 — 从 full_segments 按时间窗筛出 hook 专属条目
+    # 避免依赖 segment 级 subtitle_en 的索引错位（hook 时间窗索引通常 < segment 起始索引）
+    hook_en = seg.get("hook_subtitle_en", {})
+    hook_cn_raw = seg.get("hook_subtitle_cn", [])
+    # 从 full_segments 中精确定位 hook 覆盖的条目（保留原始对象引用，确保 index 计算一致）
+    hook_full_segments = [s for s in full_segments
+                          if s["end"] > hook_start + 0.05 and s["start"] < hook_end - 0.05]
+    if not hook_full_segments and hook_cn_raw:
+        # 兜底：如果 full_segments 为空或时间过滤失败，用 hook_cn_raw 的 start/end 构建
+        hook_full_segments = [s for s in full_segments
+                              for h in hook_cn_raw
+                              if abs(s.get("start", 0) - h.get("start", 0)) < 0.02
+                              and abs(s.get("end", 0) - h.get("end", 0)) < 0.02]
+    # 为 hook 构建 1-based 索引一致的英文字幕映射
+    hook_subtitle_en = {}
+    if hook_full_segments and hook_en:
+        for hi, h_entry in enumerate(hook_full_segments):
+            idx_1based = hi + 1
+            # hook_en 的 key 是原 segments 中的绝对索引，需要映射到 hook 内部索引
+            # 尝试用 hook_cn_raw 中的原始位置信息匹配
+            h_start = h_entry.get("start", 0)
+            h_end = h_entry.get("end", 0)
+            for hcr in hook_cn_raw:
+                if abs(hcr.get("start", 0) - h_start) < 0.02 and abs(hcr.get("end", 0) - h_end) < 0.02:
+                    # hook_en key 是原 segments 的 1-based 索引；需要找到 full_segments 中的绝对位置
+                    abs_idx = None
+                    for ai, fs in enumerate(full_segments):
+                        if abs(fs.get("start", 0) - h_start) < 0.02 and abs(fs.get("end", 0) - h_end) < 0.02:
+                            abs_idx = ai + 1
+                            break
+                    if abs_idx is not None and str(abs_idx) in hook_en:
+                        hook_subtitle_en[str(idx_1based)] = hook_en[str(abs_idx)]
+                    break
+    if not hook_full_segments:
+        hook_full_segments = full_segments  # 完全兜底
+    b_roll_keyword = seg.get("b_roll_keyword", "")
+    
+    # 读取 B-Roll 全局开关
+    broll_enabled = True
+    try:
+        _cfg_path = Path(__file__).resolve().parent / "config.json"
+        if _cfg_path.exists():
+            with open(_cfg_path, "r", encoding="utf-8") as cf:
+                _tmp_cfg = json.load(cf)
+                broll_enabled = _tmp_cfg.get("b_roll", {}).get("enable", True)
+    except Exception:
+        pass
+    
+    hook_b_roll_path = None
+    if broll_enabled and b_roll_keyword:
+        from utils.b_roll_fetcher import fetch_pexels_video
+        cache_dir = platform_dir.parent.parent / "cache" / "b_roll"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        import re
+        safe_kw = re.sub(r'[^a-zA-Z0-9]', '_', b_roll_keyword)
+        b_roll_target = cache_dir / f"{safe_kw}.mp4"
+        if fetch_pexels_video(b_roll_keyword, str(b_roll_target)):
+            hook_b_roll_path = str(b_roll_target)
+            
     try:
         registry_file = Path(__file__).resolve().parent / "data" / "banned_words_registry.json"
         if registry_file.exists():
@@ -433,7 +554,7 @@ def process_single_segment(seg: dict, platform_name: str, video_path: str, words
         print(f"  ⏭️ [{clip_num:02d}] 【{title}】已存在且大小正常，自动跳过压制。")
         return
         
-    print(f"  ⟳ [{clip_num:02d}] 正在并发压制 -> 【{title}】")
+    print(f"  🎞️  [{clip_num:02d}] 正在渲染 -> 【{title}】")
     try:
         # ── 【深度像素级咬合】在回路最前端，抢先计算出正片与 Hook 吸附对齐后的绝对真实物理边界 ──
         aligned_start, aligned_end, _, _ = align_semantic_boundaries(words_data, start, end, platform_name, is_hook=False, full_segments=full_segments)
@@ -454,21 +575,26 @@ def process_single_segment(seg: dict, platform_name: str, video_path: str, words
 
         if hook_is_at_start:
             # Hook 在片头 → 只切一次正片，直接输出
-            cut_segment(platform_name, video_path, start, end, str(seg_tmp), words_data=words_data, mutes=mutes, is_hook=False, full_segments=full_segments, v_duration=v_duration, bitrate=bitrate, subtitle_en=subtitle_en, emotions=seg_emotions)
+            cut_segment(platform_name, video_path, start, end, str(seg_tmp), words_data=words_data, mutes=mutes, is_hook=False, full_segments=full_segments, v_duration=v_duration, bitrate=bitrate, subtitle_en=subtitle_en, emotions=seg_emotions, highlight_words=highlight_words)
             if final_path.exists(): final_path.unlink()
             seg_tmp.rename(final_path)
-            print(f"  ✅ [{clip_num:02d}] [高潮已在开头] 吸附对齐成功，直接输出正片！")
+            print(f"  ✅ [{clip_num:02d}] Hook 已在视频开头，直接输出完整片段")
         else:
             # Hook 不在片头 → 正片 + Hook 并行切割，减少一倍 ffmpeg 等待时间
             hook_tmp = platform_dir / f"_hook_{clip_num:02d}_tmp.mp4"
             hook_mutes = [m for m in mutes if aligned_hook_start <= m["start"] <= aligned_hook_end]
 
-            with ThreadPoolExecutor(max_workers=2) as _cut_executor:
-                # antigravity: 透传 subtitle_en 确保 Hook 压制和主正片压制都带上英文翻译层
-                _f_main = _cut_executor.submit(cut_segment, platform_name, video_path, start, end, str(seg_tmp), words_data, mutes, False, full_segments, v_duration, bitrate, subtitle_en, seg_emotions)
-                _f_hook = _cut_executor.submit(cut_segment, platform_name, video_path, hook_start, hook_end, str(hook_tmp), words_data, hook_mutes, True, full_segments, v_duration, bitrate, subtitle_en, seg_emotions)
-                _f_main.result()
-                _f_hook.result()
+            if V_ENCODER == "h264_videotoolbox":
+                # 硬件编码器全局会话数有限，避免嵌套并发导致降级到 CPU 软编
+                cut_segment(platform_name, video_path, start, end, str(seg_tmp), words_data, mutes, False, full_segments, v_duration, bitrate, subtitle_en, seg_emotions)
+                cut_segment(platform_name, video_path, hook_start, hook_end, str(hook_tmp), words_data, hook_mutes, True, hook_full_segments, v_duration, bitrate, hook_subtitle_en, seg_emotions, highlight_words, hook_b_roll_path)
+            else:
+                with ThreadPoolExecutor(max_workers=2) as _cut_executor:
+                    # antigravity: 主正片用 segment 级字幕，Hook 用专属 key 映射字幕
+                    _f_main = _cut_executor.submit(cut_segment, platform_name, video_path, start, end, str(seg_tmp), words_data, mutes, False, full_segments, v_duration, bitrate, subtitle_en, seg_emotions)
+                    _f_hook = _cut_executor.submit(cut_segment, platform_name, video_path, hook_start, hook_end, str(hook_tmp), words_data, hook_mutes, True, hook_full_segments, v_duration, bitrate, hook_subtitle_en, seg_emotions, highlight_words, hook_b_roll_path)
+                    _f_main.result()
+                    _f_hook.result()
             
             # 物理重编码拼接黄金 Hook 片头 + 主片段
             if final_path.exists(): final_path.unlink()
@@ -503,7 +629,7 @@ def process_single_segment(seg: dict, platform_name: str, video_path: str, words
             # 清理物理临时中转片
             hook_tmp.unlink(missing_ok=True)
             seg_tmp.unlink(missing_ok=True)
-            print(f"  ✅ [{clip_num:02d}] [爆款 Hook 片头拼接] 像素级咬合与重编码混淆完成！")
+            print(f"  ✅ [{clip_num:02d}] 片头拼接完成")
             
             # ── 🎭 超级沙盒质检与音画情绪对齐审计 ──
             # 检测是否启用了全局 enable_video_qa 开关
@@ -591,7 +717,7 @@ def main():
         print("未检测到新的待压制原始元数据 JSON。")
         return
 
-    print(f"\n{'═'*60}\n  🎬 剪辑手启动：检测到 {len(info_files)} 组待压制原始元数据\n{'═'*60}")
+    print(f"\n{'═'*60}\n  🎬 开始视频渲染：共 {len(info_files)} 组切片待处理\n{'═'*60}")
 
     for idx, info_file in enumerate(info_files, 1):
         try:
@@ -607,17 +733,37 @@ def main():
             seg_emotions = metadata.get("seg_emotions", {})
             
             platform_dir = info_file.parent
-            print(f"\n👉 [{idx}/{len(info_files)}] 正在为平台 [{platform_name.upper()}] 渲染高清 Hook 切片矩阵...")
+            print(f"\n👉 [{idx}/{len(info_files)}] [{platform_name.upper()}] 平台切片渲染中...")
             v_duration = video_duration(video_path)
             bitrate = get_video_bitrate(video_path)
-            print(f"  🎬 自适应限制最高码率: {bitrate} (基于原视频码率)")
+            print(f"  📐 画质设置：自动匹配原视频码率 {bitrate}，保证清晰度同时控制文件大小")
             
-            # ── 🚀 多线程并发压制核心（带实时进度条监控） ──
-            max_workers = min(4, os.cpu_count() or 4)
+            # ── 🚀 多线程并发压制核心（跨平台自适应算力压榨） ──
+            def get_optimal_thread_count(encoder: str) -> int:
+                import os
+                cpu_cores = os.cpu_count() or 4
+                
+                if "videotoolbox" in encoder:
+                    # Apple Silicon / Intel Mac: 并发敏感，超过 3-4 个流容易触发 -12902 硬件死锁
+                    return 3
+                elif "nvenc" in encoder:
+                    # NVIDIA GPU 硬件编码器: 消费级显卡（RTX系列）限制并发会话，新型号与驱动已放宽，5 线程能安全吃满算力
+                    return 5
+                elif "qsv" in encoder:
+                    # Intel Quick Sync 核心显卡: 比较抗造，压榨至 5 线程
+                    return 5
+                elif "amf" in encoder:
+                    # AMD GPU 硬件编码器
+                    return 4
+                else:
+                    # 纯 CPU 软件编码 (libx264/x265): 吃满多核，按核心数 60% 分配以保证系统不假死，最高封顶 12 避免内存溢出
+                    return min(max(2, int(cpu_cores * 0.6)), 12)
+            
+            max_workers = get_optimal_thread_count(V_ENCODER)
             total_clips = len(segments)
             completed_count = 0
             
-            print(f"  ↳ 启动 ThreadPoolExecutor 并发调度，线程数: {max_workers}，待压制切片数: {total_clips}")
+            print(f"  ↳ 启动并行渲染，{max_workers} 线程同时处理 {total_clips} 个切片")
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 futures = {
                     executor.submit(process_single_segment, seg, platform_name, video_path, words_data, full_segments, platform_dir, v_duration, transition_files, bitrate, seg_emotions): seg
@@ -632,13 +778,13 @@ def main():
                         fut.result()  # 阻塞触发潜在异常
                         completed_count += 1
                         percentage = (completed_count / total_clips) * 100
-                        print(f"  📊 [当前进度] 平台 [{platform_name.upper()}] 切片压制已完成: {completed_count}/{total_clips} ({percentage:.1f}%) | ✅ [{clip_num:02d}] 【{title}】渲染成功")
+                        print(f"  📊 进度: {completed_count}/{total_clips} ({percentage:.0f}%) | ✅ [{clip_num:02d}] 【{title}】渲染完成")
                     except Exception as e:
                         print(f"  ❌ [{clip_num:02d}] 【{title}】渲染失败: {e}")
                         raise e
             
             # ── 🎯 自动实时生成配套精美大字报封面 ──
-            print(f"\n🎨 [自动运营] 正在为平台 [{platform_name.upper()}] 实时压制超清封面...")
+            print(f"\n🖼️  正在生成 [{platform_name.upper()}] 平台视频封面...")
             try:
                 # 读取配置和环境变量，动态决定是否向封面引擎注入高级参数
                 ai_bg = os.getenv("AI_BG_COVER", "").lower() in ("true", "1", "yes")
@@ -671,7 +817,7 @@ def main():
 
             # 处理完成后，物理删除 metadata 描述，确保不重复处理
             info_file.unlink(missing_ok=True)
-            print(f"🎉 平台 [{platform_name.upper()}] 切片矩阵压制圆满完成！")
+            print(f"🎉 [{platform_name.upper()}] 所有切片渲染完成！")
             
         except Exception as e:
             print(f"❌ 压制元数据失败 {info_file.name}: {e}")
