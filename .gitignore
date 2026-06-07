@@ -40,3 +40,4 @@ venv/
 
 # Claude Code 本地会话数据
 .claude/
+site/

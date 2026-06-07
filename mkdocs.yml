@@ -1,0 +1,64 @@
+site_name: AI-Matrix-Clipper
+site_description: AI 智能切片引擎 —— 输入长视频，自动找爆点、剪片子、做封面、写标题、一键上传 B站
+site_author: hrobrty
+repo_url: https://github.com/hrobrty/AI-Matrix-Clipper
+repo_name: hrobrty/AI-Matrix-Clipper
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  language: zh
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-7
+        name: 切换暗色模式
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-4
+        name: 切换亮色模式
+  features:
+    - navigation.instant
+    - navigation.tracking
+    - navigation.tabs
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.code.annotate
+
+nav:
+  - 首页: index.md
+  - 快速开始: quickstart.md
+  - 使用指南: usage.md
+  - 配置参考: config.md
+  - 常见问题: faq.md
+  - Pro 完整版: pro.md
+
+markdown_extensions:
+  - admonition
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - tables
+  - toc:
+      permalink: true
+
+plugins:
+  - search:
+      lang: zh
+      separator: '[\s​\-、，。！？]+'
